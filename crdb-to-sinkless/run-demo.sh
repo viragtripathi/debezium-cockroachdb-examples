@@ -381,7 +381,7 @@ success "Incremental snapshot signal inserted into debezium_signal table"
 info "Waiting 20s for incremental snapshot to complete..."
 sleep 20
 
-info "Checking for snapshot records (op=r) in Kafka events..."
+info "Checking for incremental snapshot records (op=r) in Kafka events..."
 SNAP_EVENTS=$(docker exec demo-kafka kafka-console-consumer \
     --bootstrap-server localhost:9092 \
     --topic crdb.public.orders \
@@ -389,23 +389,31 @@ SNAP_EVENTS=$(docker exec demo-kafka kafka-console-consumer \
     --max-messages 50 \
     --timeout-ms 15000 2>/dev/null || true)
 
-SNAP_COUNT=$(echo "$SNAP_EVENTS" | python3 -c "
+# Rows of the changefeed's initial scan are op=r too, and they are marked source.snapshot=true (or
+# last). A read without that mark comes from the incremental snapshot. Builds with the fix for the
+# incremental marker set source.snapshot=incremental on it, older builds leave it false.
+SNAP_RESULT=$(echo "$SNAP_EVENTS" | python3 -c "
 import sys,json
-count=0
+count=marked=0
 for line in sys.stdin:
     line=line.strip()
     if not line: continue
     try:
         d=json.loads(line)
         payload = d.get('payload', d)
-        if payload.get('op') == 'r':
+        snapshot = (payload.get('source') or {}).get('snapshot')
+        if payload.get('op') == 'r' and snapshot not in ('true', 'last'):
             count += 1
+            if snapshot == 'incremental':
+                marked += 1
     except: pass
-print(count)
-" 2>/dev/null || echo "0")
+print(count, marked)
+" 2>/dev/null || echo "0 0")
+set -- $SNAP_RESULT
+SNAP_COUNT=${1:-0}; SNAP_MARKED=${2:-0}
 
 if [ "$SNAP_COUNT" -gt 0 ]; then
-    success "Incremental snapshot complete: $SNAP_COUNT snapshot records (op=r) emitted"
+    success "Incremental snapshot complete: $SNAP_COUNT snapshot records (op=r) emitted, $SNAP_MARKED marked source.snapshot=incremental"
     echo "$SNAP_EVENTS" | python3 -c "
 import sys,json
 for line in sys.stdin:
@@ -414,9 +422,10 @@ for line in sys.stdin:
     try:
         d=json.loads(line)
         payload = d.get('payload', d)
-        if payload.get('op') == 'r':
+        snapshot = (payload.get('source') or {}).get('snapshot')
+        if payload.get('op') == 'r' and snapshot not in ('true', 'last'):
             after = payload.get('after',{})
-            print(f'    op=r  order={after.get(\"order_number\",\"\")}  amount={after.get(\"amount\",\"\")}  status={after.get(\"status\",\"\")}')
+            print(f'    op=r  snapshot={snapshot}  order={after.get(\"order_number\",\"\")}  amount={after.get(\"amount\",\"\")}  status={after.get(\"status\",\"\")}')
     except: pass
 " 2>/dev/null
 else

@@ -67,7 +67,7 @@ The script is fully automated and runs through 22 steps:
 12. **Deploy** the Debezium JDBC sink connector (writes to target CRDB)
 13. **Run DML** operations: 2 UPDATEs, 1 DELETE, 1 customer UPDATE, 1 customer INSERT
 14. **Schema evolution demo**: `ALTER TABLE ADD COLUMN priority` -- detected without restart
-15. **Incremental snapshot demo**: signal-based re-snapshot of orders table -- no restart
+15. **Incremental snapshot demo**: signal-based re-snapshot of orders table -- no restart. The step counts the `op=r` records that are not initial-scan rows and reports how many of them carry `source.snapshot=incremental`
 16. **Show source connector debug logs** (changefeed processing, schema detection)
 17. **Show JDBC sink connector debug logs** (CREATE TABLE, flushing records, tombstones)
 18. **Error check** (verify zero connector errors)
