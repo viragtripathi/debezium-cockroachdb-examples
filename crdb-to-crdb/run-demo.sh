@@ -907,7 +907,23 @@ else
     warn "Output topic grew from $RESUME_BEFORE to $RESUME_AFTER after a restart with no new data -- possible replay"
 fi
 
-# Waits until a changefeed job has the given status.
+# The checks in steps 21d to 21g cover connector fixes that are in no release up to 3.7.1.Final and
+# 3.8.0.Alpha2. On those releases each check reports what it sees instead of asserting.
+NEXT_FIXES_SUPPORTED=true
+if [ "$BUILD_FROM_SOURCE" != "true" ]; then
+    case "$CONNECTOR_VERSION" in
+        3.6.*|3.7.0.*|3.7.1.*|3.8.0.Alpha1|3.8.0.Alpha2) NEXT_FIXES_SUPPORTED=false ;;
+    esac
+fi
+# Lines of a topic that contain a text. One Kafka record is one line.
+count_in_topic() {
+    docker exec demo-kafka kafka-console-consumer --bootstrap-server localhost:9092 --topic "$1" \
+        --from-beginning --timeout-ms 5000 2>/dev/null | grep -c -- "$2" || true
+}
+task_state() {
+    curl -s "http://localhost:8083/connectors/$1/status" 2>/dev/null \
+        | python3 -c "import sys,json; t=json.load(sys.stdin).get('tasks',[]); print(t[0]['state'] if t else 'NO_TASK')" 2>/dev/null || echo "UNKNOWN"
+}
 wait_for_job_status() {
     local job="$1" want="$2" status
     for i in $(seq 1 30); do
@@ -1014,6 +1030,134 @@ if [ "$WORKLOAD" = "bank" ]; then
     [ "$TGT_STATE" = "$SRC_STATE" ] || fail "Bank parity check failed: source '$SRC_STATE' vs target '$TGT_STATE'"
     success "Bank parity verified: row count, total balance, and the balance of every account match after live transfer traffic"
 fi
+
+# ── Step 21e: Changefeed redelivery (debezium/dbz#2927) ─────────────────────
+header "STEP 21e: Changefeed Redelivery (debezium/dbz#2927 -- a redelivered event is emitted once)"
+info "CockroachDB delivers changefeed events at least once: after PAUSE JOB and RESUME JOB a changefeed"
+info "writes again what it wrote since its last checkpoint. The copy differs from the first message only"
+info "in its processing time, and the connector must not emit it a second time."
+ORDERS_JOB=$(docker exec demo-cockroachdb cockroach sql --insecure --format=csv \
+    -e "SELECT job_id FROM [SHOW CHANGEFEED JOBS] WHERE status = 'running' AND description LIKE '%topic_prefix=crdb.%' AND description LIKE '%orders%' LIMIT 1;" 2>/dev/null | tail -1 | tr -d '[:space:]' || true)
+case "$ORDERS_JOB" in
+    ''|*[!0-9]*) fail "No running changefeed job for the orders table found" ;;
+esac
+# A checkpoint can fall between the insert and the pause, and then nothing is written twice. So the
+# sequence is repeated with a new order until the changefeed topic holds one of the inserts twice.
+REDELIVERED_ORDER=""
+REDELIVERED_COPIES=0
+for attempt in 1 2 3 4; do
+    ORDER_NUMBER="ORD-REDELIVERY-$attempt"
+    docker exec -i demo-cockroachdb cockroach sql --insecure -d demodb -e \
+        "INSERT INTO orders (order_number, customer_name, amount, status) VALUES ('$ORDER_NUMBER', 'Redelivery Check', 10.00, 'new');" >/dev/null 2>&1
+    # Give the changefeed time to write the insert to its topic before the job is paused.
+    sleep 3
+    docker exec demo-cockroachdb cockroach sql --insecure -e "PAUSE JOB $ORDERS_JOB;" >/dev/null 2>&1
+    wait_for_job_status "$ORDERS_JOB" paused || fail "Changefeed job $ORDERS_JOB did not pause"
+    docker exec demo-cockroachdb cockroach sql --insecure -e "RESUME JOB $ORDERS_JOB;" >/dev/null 2>&1
+    wait_for_job_status "$ORDERS_JOB" running || fail "Changefeed job $ORDERS_JOB did not resume"
+    for i in 1 2 3 4; do
+        REDELIVERED_COPIES=$(count_in_topic crdb.demodb.public.orders "$ORDER_NUMBER")
+        [ "${REDELIVERED_COPIES:-0}" -ge 2 ] && break
+        sleep 2
+    done
+    info "attempt $attempt: the changefeed wrote $ORDER_NUMBER to crdb.demodb.public.orders ${REDELIVERED_COPIES:-0} time(s)"
+    if [ "${REDELIVERED_COPIES:-0}" -ge 2 ]; then
+        REDELIVERED_ORDER="$ORDER_NUMBER"
+        break
+    fi
+done
+if [ -z "$REDELIVERED_ORDER" ]; then
+    warn "CockroachDB wrote no insert twice in 4 attempts (a checkpoint fell between each insert and its pause), so there is nothing to check"
+else
+    # The connector emitted the insert before the pause. Give it time to read the copy.
+    sleep 10
+    EMITTED_COPIES=$(count_in_topic crdb.public.orders "$REDELIVERED_ORDER")
+    info "$REDELIVERED_ORDER: $REDELIVERED_COPIES messages in the changefeed topic, ${EMITTED_COPIES:-0} record(s) on crdb.public.orders"
+    if [ "${EMITTED_COPIES:-0}" = "1" ]; then
+        success "The connector emitted the redelivered insert once"
+    elif [ "$NEXT_FIXES_SUPPORTED" = "true" ]; then
+        fail "Expected one record for $REDELIVERED_ORDER on crdb.public.orders, found ${EMITTED_COPIES:-0} (debezium/dbz#2927)"
+    else
+        warn "Connector $CONNECTOR_VERSION emits a redelivered event again (debezium/dbz#2927): ${EMITTED_COPIES:-0} records for $REDELIVERED_ORDER. Use BUILD_FROM_SOURCE=true or a newer release."
+    fi
+fi
+
+# ── Step 21f: Permanent SQL errors (debezium/dbz#3153) ────────────────────
+header "STEP 21f: Permanent SQL Errors Fail the Task (debezium/dbz#3153)"
+info "A third source connector (no-privilege-source-config.json) connects as a user without the"
+info "CHANGEFEED privilege. CockroachDB rejects its CREATE CHANGEFEED, and no retry changes that, so"
+info "the task must fail with CockroachDB's message instead of retrying while it reports RUNNING."
+docker exec -i demo-cockroachdb cockroach sql --insecure -d demodb -e "
+CREATE USER IF NOT EXISTS demo_no_changefeed;
+GRANT SELECT ON TABLE customers TO demo_no_changefeed;
+GRANT SYSTEM VIEWCLUSTERSETTING TO demo_no_changefeed;" >/dev/null 2>&1
+HTTP=$(curl -s -o /tmp/demo-noprivilege-response.json -w '%{http_code}' -X POST -H "Content-Type: application/json" \
+    --data @no-privilege-source-config.json http://localhost:8083/connectors)
+{ [ "$HTTP" = "201" ] || [ "$HTTP" = "409" ]; } || fail "no-privilege source deploy returned HTTP $HTTP: $(cat /tmp/demo-noprivilege-response.json)"
+NO_PRIVILEGE_STATE=UNKNOWN
+for i in $(seq 1 30); do
+    NO_PRIVILEGE_STATE=$(task_state debezium-cockroachdb-no-privilege)
+    [ "$NO_PRIVILEGE_STATE" = "FAILED" ] && break
+    sleep 2
+done
+NO_PRIVILEGE_MESSAGE=$(curl -s http://localhost:8083/connectors/debezium-cockroachdb-no-privilege/status 2>/dev/null \
+    | python3 -c "
+import sys, json
+tasks = json.load(sys.stdin).get('tasks', [])
+trace = (tasks[0].get('trace') or '') if tasks else ''
+lines = [line.strip() for line in trace.splitlines() if 'privilege' in line.lower()]
+print(lines[0][:220] if lines else '-')
+" 2>/dev/null || echo "-")
+NO_PRIVILEGE_ATTEMPTS=$(docker logs demo-connect 2>&1 | grep -c "demo_no_changefeed.*privilege" || true)
+info "task state: $NO_PRIVILEGE_STATE | privilege error lines in the Connect log: $NO_PRIVILEGE_ATTEMPTS"
+info "task error: $NO_PRIVILEGE_MESSAGE"
+if [ "$NO_PRIVILEGE_STATE" = "FAILED" ] && [ "$NO_PRIVILEGE_MESSAGE" != "-" ]; then
+    success "The task failed with CockroachDB's privilege error instead of retrying"
+elif [ "$NEXT_FIXES_SUPPORTED" = "true" ]; then
+    docker logs demo-connect 2>&1 | grep -i "no-privilege\|demo_no_changefeed" | tail -15 || true
+    fail "Expected a FAILED task that names the missing privilege (debezium/dbz#3153)"
+else
+    warn "Connector $CONNECTOR_VERSION retries a missing privilege forever while the task reports $NO_PRIVILEGE_STATE (debezium/dbz#3153). Use BUILD_FROM_SOURCE=true or a newer release."
+fi
+curl -s -X DELETE http://localhost:8083/connectors/debezium-cockroachdb-no-privilege -o /dev/null
+info "Removed the no-privilege connector"
+
+# ── Step 21g: Quoted changefeed options (debezium/dbz#3154) ─────────────
+header "STEP 21g: Quoted Changefeed Options (debezium/dbz#3154)"
+info "cockroachdb.changefeed.sink.options adds options to CREATE CHANGEFEED as they are written."
+info "A fourth source connector (sink-options-source-config.json) sets min_checkpoint_frequency = '5s'."
+info "CockroachDB does not send resolved timestamps more often than that option allows (30s by default),"
+info "whatever cockroachdb.changefeed.resolved.interval says."
+sink_options_jobs() {
+    docker exec demo-cockroachdb cockroach sql --insecure --format=csv \
+        -e "SELECT count(*) FROM [SHOW CHANGEFEED JOBS] WHERE status = 'running' AND description LIKE '%topic_prefix=crdb_options.%' AND description LIKE '%min_checkpoint_frequency = ''5s''%';" 2>/dev/null | tail -1 | tr -d '[:space:]' || true
+}
+HTTP=$(curl -s -o /tmp/demo-sinkoptions-response.json -w '%{http_code}' -X POST -H "Content-Type: application/json" \
+    --data @sink-options-source-config.json http://localhost:8083/connectors)
+{ [ "$HTTP" = "201" ] || [ "$HTTP" = "409" ]; } || fail "sink-options source deploy returned HTTP $HTTP: $(cat /tmp/demo-sinkoptions-response.json)"
+SINK_OPTIONS_JOBS=0
+for i in $(seq 1 20); do
+    SINK_OPTIONS_JOBS=$(sink_options_jobs)
+    [ "$SINK_OPTIONS_JOBS" = "1" ] && break
+    sleep 2
+done
+if [ "$SINK_OPTIONS_JOBS" = "1" ]; then
+    # Resolved timestamps go to the changefeed topic. Count what arrives in 30 seconds.
+    RESOLVED_BEFORE=$(count_in_topic crdb_options.demodb.public.customers '"resolved"')
+    sleep 30
+    RESOLVED_AFTER=$(count_in_topic crdb_options.demodb.public.customers '"resolved"')
+    info "resolved timestamps on crdb_options.demodb.public.customers: $RESOLVED_BEFORE, and $RESOLVED_AFTER about 35 seconds later"
+    success "The changefeed runs with min_checkpoint_frequency = '5s'"
+elif [ "$NEXT_FIXES_SUPPORTED" = "true" ]; then
+    docker logs demo-connect 2>&1 | grep -i "sink-options\|crdb_options" | tail -15 || true
+    fail "Expected a running changefeed with min_checkpoint_frequency = '5s' (debezium/dbz#3154)"
+else
+    warn "Connector $CONNECTOR_VERSION doubles the quotes in cockroachdb.changefeed.sink.options, so CockroachDB rejects the statement and no changefeed exists (debezium/dbz#3154). Use BUILD_FROM_SOURCE=true or a newer release."
+fi
+curl -s -X DELETE http://localhost:8083/connectors/debezium-cockroachdb-sink-options -o /dev/null
+docker exec demo-cockroachdb cockroach sql --insecure \
+    -e "CANCEL JOBS (SELECT job_id FROM [SHOW CHANGEFEED JOBS] WHERE status = 'running' AND description LIKE '%topic_prefix=crdb_options.%');" >/dev/null 2>&1 || true
+info "Removed the sink-options connector and its changefeed"
 
 # ── Step 22: Summary ───────────────────────────────────────────────────────
 header "DEMO COMPLETE"

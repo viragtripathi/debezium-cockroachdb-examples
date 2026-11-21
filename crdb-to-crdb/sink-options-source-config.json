@@ -1,0 +1,22 @@
+{
+  "name": "debezium-cockroachdb-sink-options",
+  "config": {
+    "connector.class": "io.debezium.connector.cockroachdb.CockroachDBConnector",
+    "database.hostname": "cockroachdb",
+    "database.port": "26257",
+    "database.user": "demo",
+    "database.password": "",
+    "database.dbname": "demodb",
+    "topic.prefix": "crdb_options",
+    "table.include.list": "public.customers",
+    "cockroachdb.changefeed.resolved.interval": "5s",
+    "cockroachdb.changefeed.sink.options": "min_checkpoint_frequency = '5s'",
+    "cockroachdb.changefeed.sink.type": "kafka",
+    "cockroachdb.changefeed.sink.uri": "kafka://kafka:9092",
+    "cockroachdb.changefeed.kafka.consumer.group.prefix": "debezium-cockroachdb-sink-options",
+    "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "key.converter.schemas.enable": "false",
+    "value.converter.schemas.enable": "false"
+  }
+}
