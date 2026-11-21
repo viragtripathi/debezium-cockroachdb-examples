@@ -907,6 +907,18 @@ else
     warn "Output topic grew from $RESUME_BEFORE to $RESUME_AFTER after a restart with no new data -- possible replay"
 fi
 
+# Waits until a changefeed job has the given status.
+wait_for_job_status() {
+    local job="$1" want="$2" status
+    for i in $(seq 1 30); do
+        status=$(docker exec demo-cockroachdb cockroach sql --insecure --format=csv \
+            -e "SELECT status FROM [SHOW CHANGEFEED JOBS] WHERE job_id = $job;" 2>/dev/null | tail -1 | tr -d '[:space:]' || true)
+        [ "$status" = "$want" ] && return 0
+        sleep 1
+    done
+    return 1
+}
+
 # ── Step 21d: Optional bank workload (WORKLOAD=bank) ───────────────────────
 if [ "$WORKLOAD" = "bank" ]; then
     header "STEP 21d: Bank Workload (realistic traffic + balance conservation check)"
@@ -945,25 +957,62 @@ if [ "$WORKLOAD" = "bank" ]; then
         --duration="$WORKLOAD_DURATION" --max-rate="$WORKLOAD_MAX_RATE" "$PGURL" >/dev/null 2>&1
     success "Workload finished"
 
-    # The bank workload only moves money between accounts, so the row count and the
-    # total balance are invariants: once the pipeline drains, both must match exactly.
-    SRC_STATE=$(docker exec demo-cockroachdb cockroach sql --insecure -d bank --format=csv \
-        -e "SELECT count(*) || '|' || sum(balance) FROM bank" 2>/dev/null | tail -1)
-    info "Source after workload: count|sum(balance) = $SRC_STATE"
+    # Make CockroachDB deliver the tail of the workload again (debezium/dbz#2927): pause and resume the
+    # changefeed of the bank connector. An account that changed more than once gets all of those changes
+    # again, in their order, so the target must still end on the latest balance of every account.
+    BANK_JOB=$(docker exec demo-cockroachdb cockroach sql --insecure --format=csv \
+        -e "SELECT job_id FROM [SHOW CHANGEFEED JOBS] WHERE status = 'running' AND description LIKE '%topic_prefix=bank.%' LIMIT 1;" 2>/dev/null | tail -1 | tr -d '[:space:]' || true)
+    case "$BANK_JOB" in
+        ''|*[!0-9]*)
+            warn "No running changefeed job of the bank connector found, skipping the redelivery"
+            ;;
+        *)
+            BANK_MESSAGES_BEFORE=$(get_end_offset bank.bank.public.bank)
+            docker exec demo-cockroachdb cockroach sql --insecure -e "PAUSE JOB $BANK_JOB;" >/dev/null 2>&1
+            wait_for_job_status "$BANK_JOB" paused || fail "Changefeed job $BANK_JOB did not pause"
+            docker exec demo-cockroachdb cockroach sql --insecure -e "RESUME JOB $BANK_JOB;" >/dev/null 2>&1
+            wait_for_job_status "$BANK_JOB" running || fail "Changefeed job $BANK_JOB did not resume"
+            # The changefeed needs some seconds to start again. Wait until the topic has stopped growing.
+            BANK_MESSAGES_AFTER=$BANK_MESSAGES_BEFORE
+            for i in $(seq 1 20); do
+                sleep 3
+                BANK_MESSAGES_NOW=$(get_end_offset bank.bank.public.bank)
+                if [ "$BANK_MESSAGES_NOW" = "$BANK_MESSAGES_AFTER" ] && [ "$i" -ge 5 ]; then
+                    break
+                fi
+                BANK_MESSAGES_AFTER=$BANK_MESSAGES_NOW
+            done
+            info "Paused and resumed changefeed job $BANK_JOB: $((BANK_MESSAGES_AFTER - BANK_MESSAGES_BEFORE)) more messages on bank.bank.public.bank afterwards"
+            ;;
+    esac
+
+    # The bank workload only moves money between accounts, so the row count and the total balance
+    # are invariants. They hold for many intermediate states too (the total is the same before and
+    # after any transfer), so the check also compares a hash over the balance of every account: once
+    # the pipeline drains, the target must hold the latest balance of each one.
+    bank_state() {
+        docker exec "$1" cockroach sql --insecure -d "$2" --format=csv \
+            -e "SELECT count(*) || '|' || sum(balance) || '|' || sha256(string_agg(id::STRING || ':' || balance::STRING, ',' ORDER BY id)) FROM $3" 2>/dev/null | tail -1
+    }
+    SRC_STATE=$(bank_state demo-cockroachdb bank bank)
+    case "$SRC_STATE" in
+        *'|'*'|'*) ;;
+        *) fail "Could not read the state of the bank table from the source: '$SRC_STATE'" ;;
+    esac
+    info "Source after workload: count|sum(balance)|hash of all balances = $(echo "$SRC_STATE" | cut -c1-40)..."
 
     info "Waiting for the pipeline to drain (polling target for parity)..."
     TGT_STATE=""
     for i in $(seq 1 60); do
-        TGT_STATE=$(docker exec demo-cockroachdb-target cockroach sql --insecure -d targetdb --format=csv \
-            -e "SELECT count(*) || '|' || sum(balance) FROM bank_public_bank" 2>/dev/null | tail -1 || echo "")
+        TGT_STATE=$(bank_state demo-cockroachdb-target targetdb bank_public_bank || echo "")
         if [ "$TGT_STATE" = "$SRC_STATE" ]; then break; fi
         echo -n "."
         sleep 3
     done
     echo ""
-    info "Target after drain:   count|sum(balance) = $TGT_STATE"
+    info "Target after drain:   count|sum(balance)|hash of all balances = $(echo "$TGT_STATE" | cut -c1-40)..."
     [ "$TGT_STATE" = "$SRC_STATE" ] || fail "Bank parity check failed: source '$SRC_STATE' vs target '$TGT_STATE'"
-    success "Bank parity verified: row count and total balance match exactly after live transfer traffic"
+    success "Bank parity verified: row count, total balance, and the balance of every account match after live transfer traffic"
 fi
 
 # ── Step 22: Summary ───────────────────────────────────────────────────────

@@ -116,8 +116,16 @@ for that database, and runs concurrent balance transfers for `WORKLOAD_DURATION`
 
 The verification uses the workload's own invariant: bank only moves money between accounts, so
 once the pipeline drains, both the row count and `sum(balance)` must match exactly between
-source and target. A mismatch in either means an event was lost, duplicated in a
-non-idempotent way, or applied with wrong values.
+source and target. Because the total is the same before and after any transfer, the script also
+compares a hash over the balance of every account. A mismatch in any of the three means an event
+was lost, duplicated in a non-idempotent way, applied with wrong values, or applied out of order.
+
+Before that check the script pauses and resumes the changefeed job of the bank connector.
+CockroachDB then writes the events since the last checkpoint of the changefeed to the topic a
+second time ([debezium/dbz#2927](https://github.com/debezium/dbz/issues/2927)). An account that
+changed more than once is delivered again with all of those changes, in their order, so the
+target must still end on the latest balance of every account. A higher `WORKLOAD_MAX_RATE`
+puts more changes of the same accounts into that interval.
 
 ## Services
 
