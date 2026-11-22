@@ -1159,6 +1159,184 @@ docker exec demo-cockroachdb cockroach sql --insecure \
     -e "CANCEL JOBS (SELECT job_id FROM [SHOW CHANGEFEED JOBS] WHERE status = 'running' AND description LIKE '%topic_prefix=crdb_options.%');" >/dev/null 2>&1 || true
 info "Removed the sink-options connector and its changefeed"
 
+# The checks in steps 21h to 21k cover connector fixes that are in no release yet. They run with a
+# connector that is built from source, or when REUSE_FIXES_SUPPORTED=true says that the release has them.
+REUSE_FIXES_SUPPORTED="${REUSE_FIXES_SUPPORTED:-$BUILD_FROM_SOURCE}"
+task_trace_line() {
+    curl -s "http://localhost:8083/connectors/$1/status" 2>/dev/null | python3 -c "
+import sys, json
+tasks = json.load(sys.stdin).get('tasks', [])
+trace = (tasks[0].get('trace') or '') if tasks else ''
+lines = [line.strip() for line in trace.splitlines() if sys.argv[1].lower() in line.lower()]
+print(lines[0][:300] if lines else '-')
+" "$2" 2>/dev/null || echo "-"
+}
+shipments_jobs() {
+    docker exec demo-cockroachdb cockroach sql --insecure --format=csv \
+        -e "SELECT count(*) FROM [SHOW CHANGEFEED JOBS] WHERE status = 'running' AND description LIKE '%topic_prefix=crdb.''%' AND description LIKE '%shipments%';" 2>/dev/null | tail -1 | tr -d '[:space:]' || true
+}
+
+# ── Step 21h: A table that is added to table.include.list ─────────────────
+header "STEP 21h: A Table Added to table.include.list"
+info "The changefeeds of the connector keep running in CockroachDB while the connector restarts. A table"
+info "that is added to table.include.list needs a changefeed of its own. The demo user is not an admin:"
+info "the table is created, the CHANGEFEED privilege is granted, and then the table is added."
+if [ "$REUSE_FIXES_SUPPORTED" != "true" ]; then
+    warn "Connector $CONNECTOR_VERSION gives an added table no changefeed while the changefeed of the other tables runs. Steps 21h to 21k need BUILD_FROM_SOURCE=true or a newer release."
+else
+    docker exec -i demo-cockroachdb cockroach sql --insecure -d demodb -e "
+CREATE TABLE IF NOT EXISTS public.shipments (id INT PRIMARY KEY, order_number STRING, carrier STRING);
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.shipments TO demo;
+GRANT CHANGEFEED ON TABLE public.shipments TO demo;
+UPSERT INTO public.shipments VALUES (1, 'SHIP-BEFORE-RESTART', 'ground');" >/dev/null 2>&1
+    curl -s http://localhost:8083/connectors/debezium-cockroachdb-source/config | python3 -c "
+import sys, json
+config = json.load(sys.stdin)
+tables = config['table.include.list'].split(',')
+if 'public.shipments' not in tables:
+    tables.append('public.shipments')
+config['table.include.list'] = ','.join(tables)
+print(json.dumps(config))" > /tmp/demo-source-with-shipments.json
+    HTTP=$(curl -s -o /tmp/demo-shipments-response.json -w '%{http_code}' -X PUT -H "Content-Type: application/json" \
+        --data @/tmp/demo-source-with-shipments.json http://localhost:8083/connectors/debezium-cockroachdb-source/config)
+    [ "$HTTP" = "200" ] || fail "Updating the source connector returned HTTP $HTTP: $(cat /tmp/demo-shipments-response.json)"
+    sleep 5
+    wait_for_task_running debezium-cockroachdb-source 60 || fail "The source connector did not run again after table.include.list changed"
+    # The new changefeed captures what happens after it has started. Insert until an insert arrives.
+    SHIPMENT_SEEN=0
+    for i in $(seq 2 21); do
+        docker exec -i demo-cockroachdb cockroach sql --insecure -d demodb -e \
+            "INSERT INTO public.shipments VALUES ($i, 'SHIP-AFTER-RESTART-$i', 'air');" >/dev/null 2>&1
+        sleep 3
+        SHIPMENT_SEEN=$(count_in_topic crdb.public.shipments "SHIP-AFTER-RESTART")
+        [ "${SHIPMENT_SEEN:-0}" -ge 1 ] && break
+    done
+    SHIPMENTS_JOBS=$(shipments_jobs)
+    docker logs demo-connect 2>&1 | grep -E "did not exist at the stored cursor|rejected the stored cursor .* for the added table|starts at the stored cursor .* and does not scan" | tail -2 | cut -c1-260 || true
+    info "inserts into shipments on crdb.public.shipments: ${SHIPMENT_SEEN:-0} | running changefeeds that cover shipments: ${SHIPMENTS_JOBS:-0}"
+    if [ "${SHIPMENT_SEEN:-0}" -ge 1 ] && [ "${SHIPMENTS_JOBS:-0}" = "1" ]; then
+        success "The added table has a changefeed, and its changes arrive"
+    else
+        docker logs demo-connect 2>&1 | grep -i "shipments" | tail -15 || true
+        fail "Expected one running changefeed for shipments and its inserts on crdb.public.shipments"
+    fi
+fi
+
+# ── Step 21i: A changefeed job that is canceled ───────────────────────────
+header "STEP 21i: A Canceled Changefeed Job Stops the Task"
+info "CockroachDB reports the end of a changefeed job nowhere but in its job table: the intermediate topics"
+info "just stay silent. The connector looks at its jobs every 30 seconds and stops when one has ended."
+if [ "$REUSE_FIXES_SUPPORTED" = "true" ]; then
+    SHIPMENTS_JOB=$(docker exec demo-cockroachdb cockroach sql --insecure --format=csv \
+        -e "SELECT job_id FROM [SHOW CHANGEFEED JOBS] WHERE status = 'running' AND description LIKE '%topic_prefix=crdb.''%' AND description LIKE '%shipments%' LIMIT 1;" 2>/dev/null | tail -1 | tr -d '[:space:]' || true)
+    case "$SHIPMENTS_JOB" in
+        ''|*[!0-9]*) fail "No running changefeed job for the shipments table found" ;;
+    esac
+    docker exec demo-cockroachdb cockroach sql --insecure -e "CANCEL JOB $SHIPMENTS_JOB;" >/dev/null 2>&1
+    CANCELED_STATE=UNKNOWN
+    for i in $(seq 1 60); do
+        CANCELED_STATE=$(task_state debezium-cockroachdb-source)
+        [ "$CANCELED_STATE" = "FAILED" ] && break
+        sleep 2
+    done
+    CANCELED_MESSAGE=$(task_trace_line debezium-cockroachdb-source "Changefeed job $SHIPMENTS_JOB")
+    info "task state: $CANCELED_STATE"
+    info "task error: $CANCELED_MESSAGE"
+    if [ "$CANCELED_STATE" != "FAILED" ] || [ "$CANCELED_MESSAGE" = "-" ]; then
+        docker logs demo-connect 2>&1 | grep -i "changefeed job" | tail -10 || true
+        fail "Expected a FAILED task that names changefeed job $SHIPMENTS_JOB"
+    fi
+    success "The task stopped and names the job that ended"
+    info "Restarting the task: the connector creates a new changefeed for the table"
+    curl -s -X POST "http://localhost:8083/connectors/debezium-cockroachdb-source/tasks/0/restart" -o /dev/null
+    sleep 5
+    wait_for_task_running debezium-cockroachdb-source 60 || fail "The source connector did not run again after the restart"
+    RESTARTED_SEEN=0
+    for i in $(seq 101 120); do
+        docker exec -i demo-cockroachdb cockroach sql --insecure -d demodb -e \
+            "INSERT INTO public.shipments VALUES ($i, 'SHIP-AFTER-CANCEL-$i', 'sea');" >/dev/null 2>&1
+        sleep 3
+        RESTARTED_SEEN=$(count_in_topic crdb.public.shipments "SHIP-AFTER-CANCEL")
+        [ "${RESTARTED_SEEN:-0}" -ge 1 ] && break
+    done
+    SHIPMENTS_JOBS=$(shipments_jobs)
+    # While the stored cursor is older than the table or than its grant, the offsets hold where the first
+    # changefeed of the table started, and the new one starts there again.
+    docker logs demo-connect 2>&1 | grep -E "as the point where a changefeed for the table\(s\) .* starts" | tail -1 | cut -c1-260 || true
+    info "inserts after the restart on crdb.public.shipments: ${RESTARTED_SEEN:-0} | running changefeeds that cover shipments: ${SHIPMENTS_JOBS:-0}"
+    if [ "${RESTARTED_SEEN:-0}" -ge 1 ] && [ "${SHIPMENTS_JOBS:-0}" = "1" ]; then
+        success "After the restart a new changefeed covers the table, and its changes arrive"
+    else
+        fail "Expected one running changefeed for shipments and its inserts after the restart"
+    fi
+else
+    warn "Connector $CONNECTOR_VERSION does not notice a changefeed job that has ended."
+fi
+
+# ── Step 21j: A changefeed option that does not exist ─────────────────────
+header "STEP 21j: A Changefeed Option That Does Not Exist Fails the Task"
+info "CockroachDB reports an option that does not exist without a specific SQLSTATE, like a sink that it"
+info "cannot reach. No retry can fix it, so the task must fail instead of restarting without end."
+if [ "$REUSE_FIXES_SUPPORTED" = "true" ]; then
+    python3 -c "
+import json
+config = json.load(open('sink-options-source-config.json'))
+config['name'] = 'debezium-cockroachdb-unknown-option'
+config['config']['topic.prefix'] = 'crdb_unknown_option'
+config['config']['cockroachdb.changefeed.sink.options'] = 'no_such_option'
+config['config']['cockroachdb.changefeed.kafka.consumer.group.prefix'] = 'debezium-cockroachdb-unknown-option'
+print(json.dumps(config))" > /tmp/demo-unknown-option.json
+    HTTP=$(curl -s -o /tmp/demo-unknown-option-response.json -w '%{http_code}' -X POST -H "Content-Type: application/json" \
+        --data @/tmp/demo-unknown-option.json http://localhost:8083/connectors)
+    { [ "$HTTP" = "201" ] || [ "$HTTP" = "409" ]; } || fail "unknown-option source deploy returned HTTP $HTTP: $(cat /tmp/demo-unknown-option-response.json)"
+    UNKNOWN_OPTION_STATE=UNKNOWN
+    for i in $(seq 1 30); do
+        UNKNOWN_OPTION_STATE=$(task_state debezium-cockroachdb-unknown-option)
+        [ "$UNKNOWN_OPTION_STATE" = "FAILED" ] && break
+        sleep 2
+    done
+    UNKNOWN_OPTION_MESSAGE=$(task_trace_line debezium-cockroachdb-unknown-option "invalid option")
+    info "task state: $UNKNOWN_OPTION_STATE"
+    info "task error: $UNKNOWN_OPTION_MESSAGE"
+    curl -s -X DELETE http://localhost:8083/connectors/debezium-cockroachdb-unknown-option -o /dev/null
+    if [ "$UNKNOWN_OPTION_STATE" = "FAILED" ] && [ "$UNKNOWN_OPTION_MESSAGE" != "-" ]; then
+        success "The task failed with CockroachDB's message instead of retrying"
+    else
+        fail "Expected a FAILED task that names the invalid option"
+    fi
+else
+    warn "Connector $CONNECTOR_VERSION retries a changefeed option that does not exist forever."
+fi
+
+# ── Step 21k: A sinkless changefeed without the source block ──────────────
+header "STEP 21k: A Sinkless Changefeed Needs the Source Block"
+info "A sinkless changefeed sends the events of all tables in one stream, and the table of an event is in"
+info "its source block. With a configuration that leaves the block out, the task refuses to start."
+if [ "$REUSE_FIXES_SUPPORTED" = "true" ]; then
+    HTTP=$(curl -s -o /tmp/demo-no-source-response.json -w '%{http_code}' -X POST -H "Content-Type: application/json" \
+        --data '{"name": "debezium-cockroachdb-no-source", "config": {"connector.class": "io.debezium.connector.cockroachdb.CockroachDBConnector", "database.hostname": "cockroachdb", "database.port": "26257", "database.user": "demo", "database.password": "", "database.dbname": "demodb", "topic.prefix": "crdb_no_source", "table.include.list": "public.customers", "cockroachdb.changefeed.sink.type": "sinkless", "cockroachdb.changefeed.enriched.properties": "schema", "key.converter": "org.apache.kafka.connect.json.JsonConverter", "value.converter": "org.apache.kafka.connect.json.JsonConverter", "key.converter.schemas.enable": "false", "value.converter.schemas.enable": "false"}}' \
+        http://localhost:8083/connectors)
+    { [ "$HTTP" = "201" ] || [ "$HTTP" = "409" ]; } || fail "no-source connector deploy returned HTTP $HTTP: $(cat /tmp/demo-no-source-response.json)"
+    NO_SOURCE_STATE=UNKNOWN
+    for i in $(seq 1 30); do
+        NO_SOURCE_STATE=$(task_state debezium-cockroachdb-no-source)
+        [ "$NO_SOURCE_STATE" = "FAILED" ] && break
+        sleep 2
+    done
+    # The task fails with "check the logs for details", and the log has the reason.
+    NO_SOURCE_REASON=$(docker logs demo-connect 2>&1 | grep -c "Must include 'source' for a sinkless changefeed" || true)
+    info "task state: $NO_SOURCE_STATE | lines in the Connect log that name the reason: ${NO_SOURCE_REASON:-0}"
+    info "task error: $(task_trace_line debezium-cockroachdb-no-source "configuring")"
+    curl -s -X DELETE http://localhost:8083/connectors/debezium-cockroachdb-no-source -o /dev/null
+    if [ "$NO_SOURCE_STATE" = "FAILED" ] && [ "${NO_SOURCE_REASON:-0}" -ge 1 ]; then
+        success "The task refuses to start, and the log names the reason"
+    else
+        fail "Expected a FAILED task and the reason in the Connect log"
+    fi
+else
+    warn "Connector $CONNECTOR_VERSION accepts the configuration and then drops every event of a sinkless changefeed."
+fi
+
 # ── Step 22: Summary ───────────────────────────────────────────────────────
 header "DEMO COMPLETE"
 echo ""
