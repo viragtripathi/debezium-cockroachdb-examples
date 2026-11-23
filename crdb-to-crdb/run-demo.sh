@@ -1311,30 +1311,121 @@ fi
 # ── Step 21k: A sinkless changefeed without the source block ──────────────
 header "STEP 21k: A Sinkless Changefeed Needs the Source Block"
 info "A sinkless changefeed sends the events of all tables in one stream, and the table of an event is in"
-info "its source block. With a configuration that leaves the block out, the task refuses to start."
+info "its source block. A configuration that leaves the block out is refused: by Kafka Connect when the"
+info "connector validates its configuration (debezium/dbz#3165), otherwise by the task when it starts."
 if [ "$REUSE_FIXES_SUPPORTED" = "true" ]; then
     HTTP=$(curl -s -o /tmp/demo-no-source-response.json -w '%{http_code}' -X POST -H "Content-Type: application/json" \
         --data '{"name": "debezium-cockroachdb-no-source", "config": {"connector.class": "io.debezium.connector.cockroachdb.CockroachDBConnector", "database.hostname": "cockroachdb", "database.port": "26257", "database.user": "demo", "database.password": "", "database.dbname": "demodb", "topic.prefix": "crdb_no_source", "table.include.list": "public.customers", "cockroachdb.changefeed.sink.type": "sinkless", "cockroachdb.changefeed.enriched.properties": "schema", "key.converter": "org.apache.kafka.connect.json.JsonConverter", "value.converter": "org.apache.kafka.connect.json.JsonConverter", "key.converter.schemas.enable": "false", "value.converter.schemas.enable": "false"}}' \
         http://localhost:8083/connectors)
-    { [ "$HTTP" = "201" ] || [ "$HTTP" = "409" ]; } || fail "no-source connector deploy returned HTTP $HTTP: $(cat /tmp/demo-no-source-response.json)"
-    NO_SOURCE_STATE=UNKNOWN
-    for i in $(seq 1 30); do
-        NO_SOURCE_STATE=$(task_state debezium-cockroachdb-no-source)
-        [ "$NO_SOURCE_STATE" = "FAILED" ] && break
-        sleep 2
-    done
-    # The task fails with "check the logs for details", and the log has the reason.
-    NO_SOURCE_REASON=$(docker logs demo-connect 2>&1 | grep -c "Must include 'source' for a sinkless changefeed" || true)
-    info "task state: $NO_SOURCE_STATE | lines in the Connect log that name the reason: ${NO_SOURCE_REASON:-0}"
-    info "task error: $(task_trace_line debezium-cockroachdb-no-source "configuring")"
-    curl -s -X DELETE http://localhost:8083/connectors/debezium-cockroachdb-no-source -o /dev/null
-    if [ "$NO_SOURCE_STATE" = "FAILED" ] && [ "${NO_SOURCE_REASON:-0}" -ge 1 ]; then
-        success "The task refuses to start, and the log names the reason"
+    if [ "$HTTP" = "400" ]; then
+        info "Kafka Connect answered HTTP 400: $(cut -c1-300 /tmp/demo-no-source-response.json)"
+        if grep -q "Must include 'source' for a sinkless changefeed" /tmp/demo-no-source-response.json; then
+            success "Kafka Connect refuses the configuration, and the response names the reason"
+        else
+            fail "Kafka Connect refused the configuration without the expected reason"
+        fi
     else
-        fail "Expected a FAILED task and the reason in the Connect log"
+        { [ "$HTTP" = "201" ] || [ "$HTTP" = "409" ]; } || fail "no-source connector deploy returned HTTP $HTTP: $(cat /tmp/demo-no-source-response.json)"
+        NO_SOURCE_STATE=UNKNOWN
+        for i in $(seq 1 30); do
+            NO_SOURCE_STATE=$(task_state debezium-cockroachdb-no-source)
+            [ "$NO_SOURCE_STATE" = "FAILED" ] && break
+            sleep 2
+        done
+        # The task fails with "check the logs for details", and the log has the reason.
+        NO_SOURCE_REASON=$(docker logs demo-connect 2>&1 | grep -c "Must include 'source' for a sinkless changefeed" || true)
+        info "task state: $NO_SOURCE_STATE | lines in the Connect log that name the reason: ${NO_SOURCE_REASON:-0}"
+        info "task error: $(task_trace_line debezium-cockroachdb-no-source "configuring")"
+        curl -s -X DELETE http://localhost:8083/connectors/debezium-cockroachdb-no-source -o /dev/null
+        if [ "$NO_SOURCE_STATE" = "FAILED" ] && [ "${NO_SOURCE_REASON:-0}" -ge 1 ]; then
+            success "The task refuses to start, and the log names the reason"
+        else
+            fail "Expected a FAILED task and the reason in the Connect log"
+        fi
     fi
 else
     warn "Connector $CONNECTOR_VERSION accepts the configuration and then drops every event of a sinkless changefeed."
+fi
+
+# ── Step 21l: Kafka Connect validates the configuration ───────────────────
+header "STEP 21l: Kafka Connect Validates the Configuration (debezium/dbz#3165)"
+info "Kafka Connect asks a connector to validate a configuration before it creates or updates the connector."
+info "The connector checks its properties and then connects to CockroachDB."
+# Errors that the validation reports for a variant of the source connector configuration:
+# validation_errors <property to change> <value> prints the error count and the messages.
+validation_errors() {
+    python3 -c "
+import json, sys
+config = json.load(open('connector-config.json'))['config']
+config['name'] = 'debezium-cockroachdb-validation'
+if sys.argv[1]:
+    config[sys.argv[1]] = sys.argv[2]
+print(json.dumps(config))" "$1" "$2" > /tmp/demo-validate-request.json
+    curl -s -X PUT -H "Content-Type: application/json" --data @/tmp/demo-validate-request.json \
+        http://localhost:8083/connector-plugins/io.debezium.connector.cockroachdb.CockroachDBConnector/config/validate \
+        | python3 -c "
+import json, sys
+result = json.load(sys.stdin)
+errors = ['%s: %s' % (c['value']['name'], e) for c in result.get('configs', []) for e in c['value'].get('errors', [])]
+print('%s|%s' % (result.get('error_count', '?'), ' ; '.join(errors)[:400]))" 2>/dev/null || echo "?|"
+}
+VALIDATE_INVALID=$(validation_errors cockroachdb.changefeed.sink.type webhook)
+info "sink type 'webhook': error count | messages = $VALIDATE_INVALID"
+case "$VALIDATE_INVALID" in
+    0\|*)
+        warn "Connector $CONNECTOR_VERSION does not validate its configuration when Kafka Connect asks (debezium/dbz#3165): an invalid property or an unreachable database shows only as a failed task."
+        ;;
+    *"cockroachdb.changefeed.sink.type: "*"Must be 'kafka' or 'sinkless'"*)
+        VALIDATE_PORT=$(validation_errors database.port 26299)
+        info "port without a listener: error count | messages = $VALIDATE_PORT"
+        VALIDATE_DATABASE=$(validation_errors database.dbname no_such_database)
+        info "database that does not exist: error count | messages = $VALIDATE_DATABASE"
+        VALIDATE_GOOD=$(validation_errors "" "")
+        info "configuration of the running connector: error count | messages = $VALIDATE_GOOD"
+        case "$VALIDATE_PORT" in *"database.hostname: Unable to connect"*) ;; *) fail "Expected a connection error for a port without a listener" ;; esac
+        case "$VALIDATE_DATABASE" in *"database.hostname: Unable to connect"*no_such_database*) ;; *) fail "Expected an error that names the database that does not exist" ;; esac
+        case "$VALIDATE_GOOD" in 0\|*) ;; *) fail "Expected no error for the configuration of the running connector" ;; esac
+        success "Kafka Connect reports an invalid property, a failed connection and a database that does not exist, and accepts the valid configuration"
+        ;;
+    *)
+        fail "Unexpected validation result for an invalid sink type: $VALIDATE_INVALID"
+        ;;
+esac
+
+# ── Step 21m: A changefeed that has to be created without the sink URI ────
+header "STEP 21m: A Missing Sink URI Is Named (debezium/dbz#3167)"
+info "In kafka mode the connector creates its changefeed into the sink of cockroachdb.changefeed.sink.uri."
+info "Without the property it can read a changefeed that exists already, and it cannot create one."
+python3 -c "
+import json
+config = json.load(open('connector-config.json'))
+config['name'] = 'debezium-cockroachdb-no-sink-uri'
+config['config']['topic.prefix'] = 'crdb_no_sink_uri'
+config['config']['table.include.list'] = 'public.customers'
+config['config'].pop('cockroachdb.changefeed.sink.uri', None)
+config['config'].pop('signal.data.collection', None)
+config['config']['cockroachdb.changefeed.kafka.bootstrap.servers'] = 'kafka:9092'
+config['config']['cockroachdb.changefeed.kafka.consumer.group.prefix'] = 'debezium-cockroachdb-no-sink-uri'
+print(json.dumps(config))" > /tmp/demo-no-sink-uri.json
+HTTP=$(curl -s -o /tmp/demo-no-sink-uri-response.json -w '%{http_code}' -X POST -H "Content-Type: application/json" \
+    --data @/tmp/demo-no-sink-uri.json http://localhost:8083/connectors)
+{ [ "$HTTP" = "201" ] || [ "$HTTP" = "409" ]; } || fail "no-sink-uri connector deploy returned HTTP $HTTP: $(cat /tmp/demo-no-sink-uri-response.json)"
+NO_SINK_URI_STATE=UNKNOWN
+for i in $(seq 1 30); do
+    NO_SINK_URI_STATE=$(task_state debezium-cockroachdb-no-sink-uri)
+    [ "$NO_SINK_URI_STATE" = "FAILED" ] && break
+    sleep 2
+done
+NO_SINK_URI_MESSAGE=$(task_trace_line debezium-cockroachdb-no-sink-uri "cockroachdb.changefeed.sink.uri is not set")
+info "task state: $NO_SINK_URI_STATE"
+info "task error: $NO_SINK_URI_MESSAGE"
+curl -s -X DELETE http://localhost:8083/connectors/debezium-cockroachdb-no-sink-uri -o /dev/null
+if [ "$NO_SINK_URI_STATE" = "FAILED" ] && [ "$NO_SINK_URI_MESSAGE" != "-" ]; then
+    success "The task failed and names the property that is missing"
+elif [ "$NO_SINK_URI_STATE" = "FAILED" ]; then
+    warn "Connector $CONNECTOR_VERSION fails with a NullPointerException when it has to create a changefeed without cockroachdb.changefeed.sink.uri (debezium/dbz#3167)."
+else
+    fail "Expected a FAILED task for a connector that has to create a changefeed without the sink URI"
 fi
 
 # ── Step 22: Summary ───────────────────────────────────────────────────────
