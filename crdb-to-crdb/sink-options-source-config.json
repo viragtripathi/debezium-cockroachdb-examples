@@ -11,6 +11,7 @@
     "table.include.list": "public.customers",
     "cockroachdb.changefeed.resolved.interval": "5s",
     "cockroachdb.changefeed.sink.options": "min_checkpoint_frequency = '5s'",
+    "cockroachdb.changefeed.option.protect_data_from_gc_on_pause": "",
     "cockroachdb.changefeed.sink.type": "kafka",
     "cockroachdb.changefeed.sink.uri": "kafka://kafka:9092",
     "cockroachdb.changefeed.kafka.consumer.group.prefix": "debezium-cockroachdb-sink-options",

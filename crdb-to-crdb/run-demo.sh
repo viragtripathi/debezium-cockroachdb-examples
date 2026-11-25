@@ -1126,6 +1126,8 @@ info "Removed the no-privilege connector"
 header "STEP 21g: Quoted Changefeed Options (debezium/dbz#3154)"
 info "cockroachdb.changefeed.sink.options adds options to CREATE CHANGEFEED as they are written."
 info "A fourth source connector (sink-options-source-config.json) sets min_checkpoint_frequency = '5s'."
+info "It also sets cockroachdb.changefeed.option.protect_data_from_gc_on_pause: one property per option,"
+info "which replaces the list. The connector writes the option itself, with a quoted value if it has one."
 info "CockroachDB does not send resolved timestamps more often than that option allows (30s by default),"
 info "whatever cockroachdb.changefeed.resolved.interval says."
 sink_options_jobs() {
@@ -1148,6 +1150,13 @@ if [ "$SINK_OPTIONS_JOBS" = "1" ]; then
     RESOLVED_AFTER=$(count_in_topic crdb_options.demodb.public.customers '"resolved"')
     info "resolved timestamps on crdb_options.demodb.public.customers: $RESOLVED_BEFORE, and $RESOLVED_AFTER about 35 seconds later"
     success "The changefeed runs with min_checkpoint_frequency = '5s'"
+    OPTION_PROPERTY_JOBS=$(docker exec demo-cockroachdb cockroach sql --insecure --format=csv \
+        -e "SELECT count(*) FROM [SHOW CHANGEFEED JOBS] WHERE status = 'running' AND description LIKE '%topic_prefix=crdb_options.%' AND description LIKE '%protect_data_from_gc_on_pause%';" 2>/dev/null | tail -1 | tr -d '[:space:]' || true)
+    if [ "$OPTION_PROPERTY_JOBS" = "1" ]; then
+        success "The option of the cockroachdb.changefeed.option.* property reached the changefeed"
+    else
+        warn "Connector $CONNECTOR_VERSION has no cockroachdb.changefeed.option.<name> properties and ignores them; it takes changefeed options from cockroachdb.changefeed.sink.options only."
+    fi
 elif [ "$NEXT_FIXES_SUPPORTED" = "true" ]; then
     docker logs demo-connect 2>&1 | grep -i "sink-options\|crdb_options" | tail -15 || true
     fail "Expected a running changefeed with min_checkpoint_frequency = '5s' (debezium/dbz#3154)"
@@ -1426,6 +1435,79 @@ elif [ "$NO_SINK_URI_STATE" = "FAILED" ]; then
     warn "Connector $CONNECTOR_VERSION fails with a NullPointerException when it has to create a changefeed without cockroachdb.changefeed.sink.uri (debezium/dbz#3167)."
 else
     fail "Expected a FAILED task for a connector that has to create a changefeed without the sink URI"
+fi
+
+# ── Step 21n: The changefeed option split_column_families is left out ─────
+header "STEP 21n: split_column_families Is Left Out (debezium/dbz#3181)"
+info "With split_column_families CockroachDB sends one event per column family for a table that has more"
+info "than one, with the columns of that family only. The connector reads every event as a complete row,"
+info "so it leaves the option out of the changefeed and logs a warning. A table with one column family"
+info "is read as before."
+python3 -c "
+import json
+config = json.load(open('connector-config.json'))
+config['name'] = 'debezium-cockroachdb-column-families'
+config['config']['topic.prefix'] = 'crdb_column_families'
+config['config']['table.include.list'] = 'public.customers'
+config['config'].pop('signal.data.collection', None)
+config['config']['cockroachdb.changefeed.sink.options'] = 'split_column_families'
+config['config']['cockroachdb.changefeed.kafka.consumer.group.prefix'] = 'debezium-cockroachdb-column-families'
+print(json.dumps(config))" > /tmp/demo-column-families.json
+HTTP=$(curl -s -o /tmp/demo-column-families-response.json -w '%{http_code}' -X POST -H "Content-Type: application/json" \
+    --data @/tmp/demo-column-families.json http://localhost:8083/connectors)
+{ [ "$HTTP" = "201" ] || [ "$HTTP" = "409" ]; } || fail "column-families connector deploy returned HTTP $HTTP: $(cat /tmp/demo-column-families-response.json)"
+COLUMN_FAMILIES_JOBS=0
+for i in $(seq 1 20); do
+    COLUMN_FAMILIES_JOBS=$(docker exec demo-cockroachdb cockroach sql --insecure --format=csv \
+        -e "SELECT count(*) FROM [SHOW CHANGEFEED JOBS] WHERE status = 'running' AND description LIKE '%topic_prefix=crdb_column_families.%' AND description NOT LIKE '%split_column_families%';" 2>/dev/null | tail -1 | tr -d '[:space:]' || true)
+    [ "$COLUMN_FAMILIES_JOBS" = "1" ] && break
+    sleep 2
+done
+info "task state: $(task_state debezium-cockroachdb-column-families) | running changefeeds without the option: $COLUMN_FAMILIES_JOBS"
+curl -s -X DELETE http://localhost:8083/connectors/debezium-cockroachdb-column-families -o /dev/null
+docker exec demo-cockroachdb cockroach sql --insecure \
+    -e "CANCEL JOBS (SELECT job_id FROM [SHOW CHANGEFEED JOBS] WHERE status = 'running' AND description LIKE '%topic_prefix=crdb_column_families.%');" >/dev/null 2>&1 || true
+if [ "$COLUMN_FAMILIES_JOBS" = "1" ]; then
+    success "The connector left split_column_families out, and its changefeed runs"
+else
+    warn "Connector $CONNECTOR_VERSION passes split_column_families to CockroachDB, which rejects it together with resolved (debezium/dbz#3181). A sinkless changefeed accepts it, and for a table with more than one column family the connector then emits the events of each column family as rows."
+fi
+
+# ── Step 21o: A table with more than one column family ────────────────────
+header "STEP 21o: A Table With Two Column Families Stops the Task (debezium/dbz#3182)"
+info "CockroachDB rejects a changefeed on a table with more than one column family, unless the changefeed is"
+info "split by column family, which the connector cannot read. The task must fail and say so, instead of"
+info "retrying an error that names an option the connector does not accept."
+docker exec -i demo-cockroachdb cockroach sql --insecure -d demodb -e "
+CREATE TABLE IF NOT EXISTS two_families (id INT PRIMARY KEY, a STRING, b STRING, FAMILY f1 (id, a), FAMILY f2 (b));
+UPSERT INTO two_families VALUES (1, 'a', 'b');" >/dev/null 2>&1
+python3 -c "
+import json
+config = json.load(open('connector-config.json'))
+config['name'] = 'debezium-cockroachdb-two-families'
+config['config']['topic.prefix'] = 'crdb_two_families'
+config['config']['table.include.list'] = 'public.two_families'
+config['config'].pop('signal.data.collection', None)
+config['config']['cockroachdb.changefeed.kafka.consumer.group.prefix'] = 'debezium-cockroachdb-two-families'
+print(json.dumps(config))" > /tmp/demo-two-families.json
+HTTP=$(curl -s -o /tmp/demo-two-families-response.json -w '%{http_code}' -X POST -H "Content-Type: application/json" \
+    --data @/tmp/demo-two-families.json http://localhost:8083/connectors)
+{ [ "$HTTP" = "201" ] || [ "$HTTP" = "409" ]; } || fail "two-families connector deploy returned HTTP $HTTP: $(cat /tmp/demo-two-families-response.json)"
+TWO_FAMILIES_STATE=UNKNOWN
+for i in $(seq 1 30); do
+    TWO_FAMILIES_STATE=$(task_state debezium-cockroachdb-two-families)
+    [ "$TWO_FAMILIES_STATE" = "FAILED" ] && break
+    sleep 2
+done
+TWO_FAMILIES_MESSAGE=$(task_trace_line debezium-cockroachdb-two-families "cannot capture a table with more than one column family")
+info "task state: $TWO_FAMILIES_STATE"
+info "task error: $TWO_FAMILIES_MESSAGE"
+curl -s -X DELETE http://localhost:8083/connectors/debezium-cockroachdb-two-families -o /dev/null
+docker exec -i demo-cockroachdb cockroach sql --insecure -d demodb -e "DROP TABLE IF EXISTS two_families;" >/dev/null 2>&1 || true
+if [ "$TWO_FAMILIES_STATE" = "FAILED" ] && [ "$TWO_FAMILIES_MESSAGE" != "-" ]; then
+    success "The task failed and says that the connector cannot capture a table with more than one column family"
+else
+    warn "Connector $CONNECTOR_VERSION retries CockroachDB's error for a table with more than one column family while the task reports $TWO_FAMILIES_STATE (debezium/dbz#3182)."
 fi
 
 # ── Step 22: Summary ───────────────────────────────────────────────────────
