@@ -1400,6 +1400,40 @@ case "$VALIDATE_INVALID" in
         case "$VALIDATE_DATABASE" in *"database.hostname: Unable to connect"*no_such_database*) ;; *) fail "Expected an error that names the database that does not exist" ;; esac
         case "$VALIDATE_GOOD" in 0\|*) ;; *) fail "Expected no error for the configuration of the running connector" ;; esac
         success "Kafka Connect reports an invalid property, a failed connection and a database that does not exist, and accepts the valid configuration"
+        # A cockroachdb.changefeed.option.<name> property for an option that is reserved for the connector
+        # (debezium/dbz#3241). The task refuses it when it starts.
+        VALIDATE_OPTION=$(validation_errors cockroachdb.changefeed.option.cursor 1700000000000000000.0000000000)
+        info "changefeed option property for the reserved option cursor: error count | messages = $VALIDATE_OPTION"
+        case "$VALIDATE_OPTION" in
+            1\|"cockroachdb.changefeed.option.cursor: "*"reserved for the connector"*)
+                python3 -c "
+import json
+config = json.load(open('connector-config.json'))
+config['name'] = 'debezium-cockroachdb-reserved-option'
+config['config']['topic.prefix'] = 'crdb_reserved_option'
+config['config']['cockroachdb.changefeed.option.cursor'] = '1700000000000000000.0000000000'
+print(json.dumps(config))" > /tmp/demo-reserved-option.json
+                HTTP=$(curl -s -o /tmp/demo-reserved-option-response.json -w '%{http_code}' -X POST -H "Content-Type: application/json" \
+                    --data @/tmp/demo-reserved-option.json http://localhost:8083/connectors)
+                info "create with that property: HTTP $HTTP"
+                if [ "$HTTP" = "400" ] && grep -q "reserved for the connector" /tmp/demo-reserved-option-response.json; then
+                    success "Kafka Connect reports a changefeed option property that is reserved for the connector and does not create the connector"
+                else
+                    curl -s -X DELETE http://localhost:8083/connectors/debezium-cockroachdb-reserved-option -o /dev/null
+                    fail "Expected HTTP 400 with the reason for a connector with a reserved changefeed option property, got HTTP $HTTP: $(cut -c1-300 /tmp/demo-reserved-option-response.json)"
+                fi
+                ;;
+            0\|*)
+                if [ "${OPTION_PROPERTY_JOBS:-0}" = "1" ]; then
+                    warn "Connector $CONNECTOR_VERSION accepts a changefeed option property for a reserved option when Kafka Connect validates the configuration; the task refuses it when it starts (debezium/dbz#3241)."
+                else
+                    info "Connector $CONNECTOR_VERSION has no cockroachdb.changefeed.option.<name> properties, so the validation has nothing to report for them."
+                fi
+                ;;
+            *)
+                fail "Unexpected validation result for a reserved changefeed option property: $VALIDATE_OPTION"
+                ;;
+        esac
         ;;
     *)
         fail "Unexpected validation result for an invalid sink type: $VALIDATE_INVALID"
