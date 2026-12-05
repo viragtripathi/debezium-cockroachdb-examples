@@ -48,6 +48,7 @@ CONNECTOR_VERSION=3.7.0.Final COCKROACHDB_VERSION=v25.4.22 DEBEZIUM_VERSION=3.7.
 | `SKIP_BUILD`          | `false`       | Skip download/build, use existing jars in `connect-plugins/` |
 | `OBSERVABILITY`       | `false`       | Also start the Prometheus + Grafana metrics overlay (`observability/`) |
 | `WORKLOAD`            | (unset)       | `bank` adds a realistic-traffic phase using `cockroach workload bank` |
+| `OLD_PATCH_VERSION`   | (unset)       | Step 21p starts one more CockroachDB node of this version, for example `v25.4.21` |
 | `WORKLOAD_DURATION`   | `30s`         | How long the bank workload runs                              |
 | `WORKLOAD_MAX_RATE`   | `50`          | Cap on bank workload operations per second                   |
 
@@ -88,6 +89,7 @@ The script is fully automated and runs through 22 steps:
 21m. **Missing sink URI check** ([debezium/dbz#3167](https://github.com/debezium/dbz/issues/3167)): the step creates a connector in `kafka` mode without `cockroachdb.changefeed.sink.uri`, which has to create its changefeed; its task must fail and name the property
 21n. **Changefeed option check** ([debezium/dbz#3181](https://github.com/debezium/dbz/issues/3181)): the step creates a connector whose `cockroachdb.changefeed.sink.options` contain `split_column_families`; the connector must leave the option out, so that its changefeed runs without it
 21o. **Column family check** ([debezium/dbz#3182](https://github.com/debezium/dbz/issues/3182)): the step creates a table with two column families and a connector for it; its task must fail and say that the connector cannot capture a table with more than one column family
+21p. **Old patch release check** ([debezium/dbz#3240](https://github.com/debezium/dbz/issues/3240)): with `OLD_PATCH_VERSION` set, for example `OLD_PATCH_VERSION=v25.4.21`, the step starts one more CockroachDB node of that version and a connector for it. Since version 42.7.15 the PostgreSQL JDBC driver looks a table up by name with `OPERATOR(pg_catalog.~~)`, which CockroachDB accepts from v24.3.38, v25.2.30, v25.4.22, v26.2.13, v26.3.7 and v26.4.2 on; on an older patch release the task must fail and say that CockroachDB has to be upgraded. A connector whose driver is older runs on that node. Without `OLD_PATCH_VERSION` the step is skipped
 22. **Print summary** with all service URLs and interactive commands
 
 ## What the Demo Proves

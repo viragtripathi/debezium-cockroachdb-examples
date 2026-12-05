@@ -17,6 +17,10 @@ OBSERVABILITY="${OBSERVABILITY:-false}"
 # Optional realistic traffic: WORKLOAD=bank runs the built-in cockroach bank workload through the
 # pipeline and verifies row-count and total-balance parity between source and target.
 WORKLOAD="${WORKLOAD:-}"
+
+# Optional check of step 21p: OLD_PATCH_VERSION=v25.4.21 starts one more CockroachDB node of a patch
+# release that does not accept the operator of the PostgreSQL JDBC driver 42.7.15 for a lookup by name.
+OLD_PATCH_VERSION="${OLD_PATCH_VERSION:-}"
 COMPOSE_FILES="-f docker-compose.yml"
 if [ "$OBSERVABILITY" = "true" ]; then
     COMPOSE_FILES="$COMPOSE_FILES -f observability/docker-compose.observability.yml"
@@ -197,6 +201,7 @@ done
 success "Required host ports are available: $DEMO_PORTS"
 
 header "STEP 3: Start Docker Compose (Source CRDB + Target CRDB + Kafka + Connect)"
+docker rm -f demo-cockroachdb-old-patch >/dev/null 2>&1 || true
 docker compose $COMPOSE_FILES down -v --remove-orphans 2>/dev/null || true
 docker compose $COMPOSE_FILES up -d --build
 success "Containers starting..."
@@ -1508,6 +1513,66 @@ if [ "$TWO_FAMILIES_STATE" = "FAILED" ] && [ "$TWO_FAMILIES_MESSAGE" != "-" ]; t
     success "The task failed and says that the connector cannot capture a table with more than one column family"
 else
     warn "Connector $CONNECTOR_VERSION retries CockroachDB's error for a table with more than one column family while the task reports $TWO_FAMILIES_STATE (debezium/dbz#3182)."
+fi
+
+# ── Step 21p: A CockroachDB patch release without the name operator of the driver ─
+header "STEP 21p: A CockroachDB Patch Release Without OPERATOR(pg_catalog.~~) (debezium/dbz#3240)"
+info "Since version 42.7.15 the PostgreSQL JDBC driver looks a table up by name with OPERATOR(pg_catalog.~~)."
+info "CockroachDB accepts that operator from v24.3.38, v25.2.30, v25.4.22, v26.2.13, v26.3.7 and v26.4.2 on."
+info "On an older patch release the task must fail and say that CockroachDB has to be upgraded."
+if [ -z "$OLD_PATCH_VERSION" ]; then
+    info "Skipped: OLD_PATCH_VERSION is not set. OLD_PATCH_VERSION=v25.4.21 starts one more CockroachDB node of that version for this step."
+else
+    docker rm -f demo-cockroachdb-old-patch >/dev/null 2>&1 || true
+    docker run -d --name demo-cockroachdb-old-patch --hostname cockroachdb-old-patch --network debezium-demo \
+        "cockroachdb/cockroach:$OLD_PATCH_VERSION" start-single-node --insecure >/dev/null \
+        || fail "Could not start a CockroachDB $OLD_PATCH_VERSION node"
+    for i in $(seq 1 30); do
+        docker exec demo-cockroachdb-old-patch cockroach sql --insecure -e "SELECT 1" >/dev/null 2>&1 && break
+        sleep 2
+    done
+    docker exec -i demo-cockroachdb-old-patch cockroach sql --insecure < setup-cockroachdb.sql >/dev/null 2>&1 \
+        || fail "Could not set up the database on the CockroachDB $OLD_PATCH_VERSION node"
+    # 't' when this CockroachDB version accepts the operator, CockroachDB's error when it does not.
+    OLD_PATCH_OPERATOR=$(docker exec demo-cockroachdb-old-patch cockroach sql --insecure --format=csv \
+        -e "SELECT 'abc' OPERATOR(pg_catalog.~~) 'a%';" 2>&1 | grep -v '^?column?' | head -1 | cut -c1-80 || true)
+    python3 -c "
+import json
+config = json.load(open('connector-config.json'))
+config['name'] = 'debezium-cockroachdb-old-patch'
+config['config']['database.hostname'] = 'cockroachdb-old-patch'
+config['config']['topic.prefix'] = 'crdb_old_patch'
+config['config']['table.include.list'] = 'public.customers'
+config['config'].pop('signal.data.collection', None)
+config['config']['cockroachdb.changefeed.kafka.consumer.group.prefix'] = 'debezium-cockroachdb-old-patch'
+print(json.dumps(config))" > /tmp/demo-old-patch.json
+    HTTP=$(curl -s -o /tmp/demo-old-patch-response.json -w '%{http_code}' -X POST -H "Content-Type: application/json" \
+        --data @/tmp/demo-old-patch.json http://localhost:8083/connectors)
+    { [ "$HTTP" = "201" ] || [ "$HTTP" = "409" ]; } || fail "old-patch connector deploy returned HTTP $HTTP: $(cat /tmp/demo-old-patch-response.json)"
+    OLD_PATCH_STATE=UNKNOWN
+    for i in $(seq 1 30); do
+        OLD_PATCH_STATE=$(task_state debezium-cockroachdb-old-patch)
+        [ "$OLD_PATCH_STATE" = "FAILED" ] && break
+        sleep 2
+    done
+    OLD_PATCH_MESSAGE=$(task_trace_line debezium-cockroachdb-old-patch "does not accept the operator")
+    OLD_PATCH_SYNTAX_ERROR=$(task_trace_line debezium-cockroachdb-old-patch "at or near")
+    info "CockroachDB $OLD_PATCH_VERSION answers the operator with: $OLD_PATCH_OPERATOR"
+    info "task state: $OLD_PATCH_STATE"
+    info "task error: $OLD_PATCH_MESSAGE"
+    curl -s -X DELETE http://localhost:8083/connectors/debezium-cockroachdb-old-patch -o /dev/null
+    docker rm -f demo-cockroachdb-old-patch >/dev/null 2>&1 || true
+    if [ "$OLD_PATCH_STATE" = "FAILED" ] && [ "$OLD_PATCH_MESSAGE" != "-" ]; then
+        success "The task failed and says that CockroachDB has to be upgraded"
+    elif [ "$OLD_PATCH_STATE" = "FAILED" ] && [ "$OLD_PATCH_SYNTAX_ERROR" != "-" ]; then
+        warn "Connector $CONNECTOR_VERSION fails with CockroachDB's syntax error and does not say that the CockroachDB version is the cause (debezium/dbz#3240)."
+    elif [ "$OLD_PATCH_STATE" = "RUNNING" ] && [ "$OLD_PATCH_OPERATOR" = "t" ]; then
+        warn "CockroachDB $OLD_PATCH_VERSION accepts the operator, so the task runs. Set OLD_PATCH_VERSION to an older patch release for this step."
+    elif [ "$OLD_PATCH_STATE" = "RUNNING" ]; then
+        success "The task runs: the PostgreSQL JDBC driver of connector $CONNECTOR_VERSION does not use the operator"
+    else
+        fail "Expected a FAILED or a RUNNING task for the connector on CockroachDB $OLD_PATCH_VERSION, got $OLD_PATCH_STATE"
+    fi
 fi
 
 # ── Step 22: Summary ───────────────────────────────────────────────────────
