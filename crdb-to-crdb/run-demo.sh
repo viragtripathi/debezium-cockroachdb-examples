@@ -1609,6 +1609,261 @@ print(json.dumps(config))" > /tmp/demo-old-patch.json
     fi
 fi
 
+# The checks in steps 21q to 21t cover connector fixes that are in no release yet. Each check reports
+# what the topics have. VALUE_FIXES_SUPPORTED=true says that the connector has the fixes, and then a
+# check that misses fails the demo. The default is the value of BUILD_FROM_SOURCE.
+VALUE_FIXES_SUPPORTED="${VALUE_FIXES_SUPPORTED:-$BUILD_FROM_SOURCE}"
+fidelity_report() {
+    local step="$1" text="$2" issues="$3" oks misses
+    oks=$(echo "$FIDELITY_RESULT" | grep -c "^OK $step " || true)
+    misses=$(echo "$FIDELITY_RESULT" | grep -c "^MISS $step " || true)
+    echo "$FIDELITY_RESULT" | grep -E "^(OK|MISS) $step " | sed -E "s/^(OK|MISS) $step /    \1: /" || true
+    if [ "${oks:-0}" -gt 0 ] && [ "${misses:-0}" = "0" ]; then
+        success "$text"
+    elif [ "$VALUE_FIXES_SUPPORTED" = "true" ]; then
+        fail "Step $step: ${misses:-0} check(s) missed with a connector that is expected to have the fixes ($issues)"
+    else
+        warn "Connector $CONNECTOR_VERSION misses ${misses:-0} check(s) of step $step ($issues)."
+    fi
+}
+# RUNNING or FAILED, whichever the task of a connector reaches first.
+settled_task_state() {
+    local state=UNKNOWN
+    for i in $(seq 1 30); do
+        state=$(task_state "$1")
+        { [ "$state" = "RUNNING" ] || [ "$state" = "FAILED" ]; } && break
+        sleep 2
+    done
+    echo "$state"
+}
+# Waits until a topic has a number of records that contain a text, for at most a minute.
+wait_for_records() {
+    local seen=0
+    for i in $(seq 1 6); do
+        seen=$(count_in_topic "$1" "$2")
+        [ "${seen:-0}" -ge "$3" ] && break
+        sleep 5
+    done
+}
+
+# ── Step 21q: Keys that CockroachDB adds or computes ──────────────────────
+header "STEP 21q: A Hash-Sharded Primary Key, No Primary Key, Computed Columns (debezium/dbz#3244, debezium/dbz#3246)"
+info "CockroachDB adds a computed shard column to a hash-sharded primary key, and the hidden column rowid to"
+info "a table without a primary key. A changefeed emits a stored computed column and no virtual one. Every"
+info "event of a row must have the same record key, and an incremental snapshot must read these tables."
+docker exec -i demo-cockroachdb cockroach sql --insecure < demo-value-fidelity.sql >/dev/null 2>&1 \
+    || fail "Could not create the tables of steps 21q to 21s"
+python3 -c "
+import json
+config = json.load(open('connector-config.json'))
+config['name'] = 'debezium-cockroachdb-fidelity'
+config['config']['topic.prefix'] = 'crdb_fidelity'
+config['config']['table.include.list'] = 'public.fid_signal,public.fid_hash,public.fid_nopk,public.fid_computed,public.fid_values'
+config['config']['signal.data.collection'] = 'demodb.public.fid_signal'
+config['config'].pop('cockroachdb.changefeed.max.tables.per.changefeed', None)
+config['config']['cockroachdb.changefeed.kafka.consumer.group.prefix'] = 'debezium-cockroachdb-fidelity'
+json.dump(config, open('/tmp/demo-fidelity.json', 'w'))
+config['name'] = 'debezium-cockroachdb-names'
+config['config']['topic.prefix'] = 'crdb_names'
+config['config']['table.include.list'] = 'public.Order Items'
+config['config'].pop('signal.data.collection', None)
+config['config']['cockroachdb.changefeed.kafka.consumer.group.prefix'] = 'debezium-cockroachdb-names'
+json.dump(config, open('/tmp/demo-names.json', 'w'))"
+for name in fidelity names; do
+    HTTP=$(curl -s -o /tmp/demo-$name-response.json -w '%{http_code}' -X POST -H "Content-Type: application/json" \
+        --data @/tmp/demo-$name.json http://localhost:8083/connectors)
+    { [ "$HTTP" = "201" ] || [ "$HTTP" = "409" ]; } || fail "$name connector deploy returned HTTP $HTTP: $(cat /tmp/demo-$name-response.json)"
+done
+FIDELITY_STATE=$(settled_task_state debezium-cockroachdb-fidelity)
+NAMES_STATE=$(settled_task_state debezium-cockroachdb-names)
+if [ "$FIDELITY_STATE" = "RUNNING" ]; then
+    # The rows that exist arrive with the initial scan of the changefeed.
+    wait_for_records crdb_fidelity.public.fid_values '"tstz"' 3
+    docker exec -i demo-cockroachdb cockroach sql --insecure -d demodb -e "
+UPDATE fid_hash SET v = 'two changed' WHERE id = 2;
+DELETE FROM fid_hash WHERE id = 3;
+UPDATE fid_nopk SET v = 'two changed' WHERE id = 2;
+DELETE FROM fid_nopk WHERE id = 3;
+UPDATE fid_computed SET qty = 5 WHERE id = 1;" >/dev/null 2>&1
+    wait_for_records crdb_fidelity.public.fid_nopk '"op":"d"' 1
+    docker exec -i demo-cockroachdb cockroach sql --insecure -d demodb -e "
+INSERT INTO fid_signal (id, type, data) VALUES ('fidelity-snapshot-1', 'execute-snapshot',
+    '{\"data-collections\": [\"demodb.public.fid_hash\", \"demodb.public.fid_nopk\", \"demodb.public.fid_values\"], \"type\": \"incremental\"}');" >/dev/null 2>&1
+    wait_for_records crdb_fidelity.public.fid_values '"snapshot":"incremental"' 3
+    # A DECIMAL of 1,100 digits, after the other rows, so that a connector that cannot read it has delivered them.
+    docker exec -i demo-cockroachdb cockroach sql --insecure -d demodb -e "
+INSERT INTO fid_values (id, amount) VALUES (4, ('1' || repeat('2', 1099))::DECIMAL);" >/dev/null 2>&1
+    wait_for_records crdb_fidelity.public.fid_values '"id":4,' 1
+fi
+if [ "$NAMES_STATE" = "RUNNING" ]; then
+    wait_for_records crdb_names.public.Order_Items '"first"' 1
+    docker exec -i demo-cockroachdb cockroach sql --insecure -d demodb \
+        -e "INSERT INTO \"Order Items\" (id, v) VALUES (2, 'second');" >/dev/null 2>&1
+    wait_for_records crdb_names.public.Order_Items '"second"' 1
+fi
+FIDELITY_RESULT=$(python3 check-value-fidelity.py 2>/dev/null || true)
+FIDELITY_END_STATE=$(task_state debezium-cockroachdb-fidelity)
+NAMES_ERROR=$(task_trace_line debezium-cockroachdb-names "Invalid topics")
+for name in fidelity names; do
+    curl -s -X DELETE http://localhost:8083/connectors/debezium-cockroachdb-$name -o /dev/null
+done
+docker exec demo-cockroachdb cockroach sql --insecure \
+    -e "CANCEL JOBS (SELECT job_id FROM [SHOW CHANGEFEED JOBS] WHERE status = 'running' AND (description LIKE '%topic_prefix=crdb_fidelity.%' OR description LIKE '%topic_prefix=crdb_names.%'));" >/dev/null 2>&1 || true
+docker exec -i demo-cockroachdb cockroach sql --insecure -d demodb \
+    -e "DROP TABLE IF EXISTS fid_signal, fid_hash, fid_nopk, fid_computed, \"Order Items\", fid_values;" >/dev/null 2>&1 || true
+info "task state after the start: $FIDELITY_STATE | at the end: $FIDELITY_END_STATE"
+fidelity_report 21q "Every event of a row has the same record key, and the incremental snapshot reads the tables" \
+    "debezium/dbz#3244, debezium/dbz#3246"
+
+# ── Step 21r: A table name that Kafka does not accept as a topic name ─────
+header "STEP 21r: A Table Name That Kafka Does Not Accept as a Topic Name (debezium/dbz#3247)"
+info "Kafka accepts letters, digits, '.', '_' and '-' in a topic name. CockroachDB escapes every other"
+info "character of a table name in the name of the intermediate topic: \"Order Items\" becomes"
+info "Order_u0020_Items. The connector must read from that topic."
+info "task state: $NAMES_STATE"
+info "task error: $NAMES_ERROR"
+fidelity_report 21r "The rows of the table \"Order Items\" arrive" "debezium/dbz#3247"
+
+# ── Step 21s: Values at the limits of their types ─────────────────────────
+header "STEP 21s: Values in Change Events and in an Incremental Snapshot (debezium/dbz#3243, debezium/dbz#3248 to debezium/dbz#3250, debezium/dbz#3253)"
+info "A JSONB string keeps its quotation marks, infinity and 24:00:00 have the values of the PostgreSQL"
+info "connector, the default of a BYTES column is its bytes, a DECIMAL of 1,100 digits arrives, and an"
+info "incremental snapshot reads every row with the values of its change event."
+fidelity_report 21s "The values arrive as CockroachDB has them, in change events and in the incremental snapshot" \
+    "debezium/dbz#3243, debezium/dbz#3248, debezium/dbz#3249, debezium/dbz#3250, debezium/dbz#3253"
+
+# ── Step 21t: The date and time columns of orders after the incremental snapshot ─
+header "STEP 21t: Source and Target Agree on Date and Time Columns After the Incremental Snapshot (debezium/dbz#3243)"
+info "Step 15 ran an incremental snapshot of orders, and the sink applied its records to the target. A"
+info "snapshot record must have the values of the change event of its row. Without the fix it has no value"
+info "for a TIMESTAMP or TIMESTAMPTZ column, and the sink sets these columns of the target to NULL."
+TEMPORAL_STATE="SELECT count(*)::STRING || '|' || sha256(string_agg(order_number || ':' || COALESCE(archive_after::STRING, 'NULL') || ':' || COALESCE(promo_at::STRING, 'NULL') || ':' || COALESCE(created_at::STRING, 'NULL') || ':' || COALESCE(pickup_time::STRING, 'NULL') || ':' || COALESCE(pickup_time_tz::STRING, 'NULL') || ':' || COALESCE(ship_by_date::STRING, 'NULL'), ',' ORDER BY order_number))"
+SRC_TEMPORAL=""; TGT_TEMPORAL=""
+for i in $(seq 1 20); do
+    SRC_TEMPORAL=$(docker exec demo-cockroachdb cockroach sql --insecure -d demodb --format=csv -e "$TEMPORAL_STATE FROM orders" 2>/dev/null | tail -1 || true)
+    TGT_TEMPORAL=$(docker exec demo-cockroachdb-target cockroach sql --insecure -d targetdb --format=csv -e "$TEMPORAL_STATE FROM crdb_public_orders" 2>/dev/null | tail -1 || true)
+    [ -n "$SRC_TEMPORAL" ] && [ "$SRC_TEMPORAL" = "$TGT_TEMPORAL" ] && break
+    sleep 3
+done
+TGT_TEMPORAL_NULLS=$(docker exec demo-cockroachdb-target cockroach sql --insecure -d targetdb --format=csv \
+    -e "SELECT (count(*) FILTER (WHERE archive_after IS NULL))::STRING || ' of ' || count(*)::STRING FROM crdb_public_orders" 2>/dev/null | tail -1 || true)
+info "source orders (count|hash of the date and time columns): $SRC_TEMPORAL"
+info "target orders (count|hash of the date and time columns): $TGT_TEMPORAL"
+info "orders without archive_after at the target: $TGT_TEMPORAL_NULLS"
+if [ -n "$SRC_TEMPORAL" ] && [ "$SRC_TEMPORAL" = "$TGT_TEMPORAL" ]; then
+    success "Source and target agree on the date and time columns of every order"
+elif [ "$VALUE_FIXES_SUPPORTED" = "true" ]; then
+    fail "The date and time columns of orders differ between source and target with a connector that is expected to have the fix (debezium/dbz#3243)"
+else
+    warn "Connector $CONNECTOR_VERSION: the date and time columns of orders differ between source and target after the incremental snapshot (debezium/dbz#3243)."
+fi
+
+# ── Step 21u: An incremental snapshot across a restart of the connector ───
+header "STEP 21u: An Incremental Snapshot Continues After a Restart of the Connector (debezium/dbz#3262)"
+info "The connector keeps the tables of a running incremental snapshot and the last row that it has emitted"
+info "in its offsets, and continues the snapshot after a restart. Without the fix the rest of the table is"
+info "not read after the restart, and no line of the log says so."
+# A chunk takes about a second, so a snapshot of 40 chunks runs long enough for a restart in its middle.
+RESTART_ROWS="${RESTART_ROWS:-4000}"
+RESTART_TOPIC=crdb_restart.public.snap_restart
+docker exec -i demo-cockroachdb cockroach sql --insecure -d demodb -e "
+CREATE TABLE snap_restart_signal (id STRING PRIMARY KEY, type STRING NOT NULL, data STRING);
+CREATE TABLE snap_restart (id INT8 PRIMARY KEY, v STRING NOT NULL);
+INSERT INTO snap_restart SELECT g, 'row ' || g::STRING FROM generate_series(1, $RESTART_ROWS) AS g;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE snap_restart_signal, snap_restart TO demo;
+GRANT CHANGEFEED ON TABLE snap_restart_signal, snap_restart TO demo;" >/dev/null 2>&1 \
+    || fail "Could not create the tables of step 21u"
+python3 -c "
+import json
+config = json.load(open('connector-config.json'))
+config['name'] = 'debezium-cockroachdb-restart'
+config['config']['topic.prefix'] = 'crdb_restart'
+config['config']['table.include.list'] = 'public.snap_restart_signal,public.snap_restart'
+config['config']['signal.data.collection'] = 'demodb.public.snap_restart_signal'
+config['config']['snapshot.mode'] = 'no_data'
+config['config']['incremental.snapshot.chunk.size'] = '100'
+config['config'].pop('cockroachdb.changefeed.max.tables.per.changefeed', None)
+config['config']['cockroachdb.changefeed.kafka.consumer.group.prefix'] = 'debezium-cockroachdb-restart'
+json.dump(config, open('/tmp/demo-restart.json', 'w'))"
+HTTP=$(curl -s -o /tmp/demo-restart-response.json -w '%{http_code}' -X POST -H "Content-Type: application/json" \
+    --data @/tmp/demo-restart.json http://localhost:8083/connectors)
+{ [ "$HTTP" = "201" ] || [ "$HTTP" = "409" ]; } || fail "restart connector deploy returned HTTP $HTTP: $(cat /tmp/demo-restart-response.json)"
+RESTART_STATE=$(settled_task_state debezium-cockroachdb-restart)
+RESTART_JOBS=0; READS_AT_RESTART=0; READS_AT_END=0
+if [ "$RESTART_STATE" = "RUNNING" ]; then
+    # The changefeed delivers a row that is written after it has started.
+    for i in $(seq 1 30); do
+        RESTART_JOBS=$(docker exec demo-cockroachdb cockroach sql --insecure --format=csv \
+            -e "SELECT count(*) FROM [SHOW CHANGEFEED JOBS] WHERE status = 'running' AND description LIKE '%topic_prefix=crdb_restart.%';" 2>/dev/null | tail -1 | tr -d '[:space:]' || true)
+        [ "${RESTART_JOBS:-0}" -ge 1 ] && break
+        sleep 1
+    done
+    docker exec -i demo-cockroachdb cockroach sql --insecure -d demodb -e "
+INSERT INTO snap_restart_signal (id, type, data) VALUES ('restart-snapshot-1', 'execute-snapshot',
+    '{\"data-collections\": [\"demodb.public.snap_restart\"], \"type\": \"incremental\"}');" >/dev/null 2>&1
+    # The table has no other events, so every record of its topic is a row of the snapshot.
+    for i in $(seq 1 60); do
+        READS_AT_RESTART=$(get_end_offset "$RESTART_TOPIC")
+        [ "${READS_AT_RESTART:-0}" -ge 1 ] && break
+        sleep 1
+    done
+    curl -s -X POST "http://localhost:8083/connectors/debezium-cockroachdb-restart/restart?includeTasks=true&onlyFailed=false" -o /dev/null
+    # The snapshot is through when every row has a record. It has stopped when the topic has not grown for
+    # a minute.
+    RESTART_PREVIOUS=-1; RESTART_IDLE=0
+    for i in $(seq 1 60); do
+        READS_AT_END=$(get_end_offset "$RESTART_TOPIC")
+        [ "${READS_AT_END:-0}" -ge "$RESTART_ROWS" ] && break
+        if [ "$READS_AT_END" = "$RESTART_PREVIOUS" ]; then RESTART_IDLE=$((RESTART_IDLE + 1)); else RESTART_IDLE=0; fi
+        [ "$RESTART_IDLE" -ge 12 ] && break
+        RESTART_PREVIOUS=$READS_AT_END
+        sleep 5
+    done
+    # A snapshot that started again from the first row is still running here. Its records count as well.
+    sleep 10
+    READS_AT_END=$(get_end_offset "$RESTART_TOPIC")
+fi
+RESTART_ROWS_READ=$(docker exec demo-kafka kafka-console-consumer --bootstrap-server localhost:9092 --topic "$RESTART_TOPIC" \
+    --from-beginning --timeout-ms 5000 2>/dev/null | python3 -c "
+import sys, json
+rows = set()
+for line in sys.stdin:
+    try:
+        record = json.loads(line)
+    except ValueError:
+        continue
+    payload = record.get('payload', record) or {}
+    if payload.get('op') == 'r' and (payload.get('after') or {}).get('id') is not None:
+        rows.add(payload['after']['id'])
+print(len(rows))" 2>/dev/null || echo 0)
+RESTART_CONTINUED=$(docker logs demo-connect 2>&1 | grep -c "It continues with table demodb.public.snap_restart" || true)
+RESTART_END_STATE=$(task_state debezium-cockroachdb-restart)
+curl -s -X DELETE http://localhost:8083/connectors/debezium-cockroachdb-restart -o /dev/null
+docker exec demo-cockroachdb cockroach sql --insecure \
+    -e "CANCEL JOBS (SELECT job_id FROM [SHOW CHANGEFEED JOBS] WHERE status = 'running' AND description LIKE '%topic_prefix=crdb_restart.%');" >/dev/null 2>&1 || true
+docker exec -i demo-cockroachdb cockroach sql --insecure -d demodb \
+    -e "DROP TABLE IF EXISTS snap_restart_signal, snap_restart;" >/dev/null 2>&1 || true
+info "task state after the start: $RESTART_STATE | at the end: $RESTART_END_STATE"
+info "records of the snapshot when the connector was restarted: $READS_AT_RESTART | at the end: $READS_AT_END"
+info "rows with a record of the snapshot: $RESTART_ROWS_READ of $RESTART_ROWS"
+info "log lines that say that the snapshot continues from the offsets: $RESTART_CONTINUED"
+if [ "$RESTART_ROWS_READ" = "$RESTART_ROWS" ] && [ "${RESTART_CONTINUED:-0}" -ge 1 ] && [ "$READS_AT_END" -lt "$((RESTART_ROWS + READS_AT_RESTART))" ]; then
+    success "The incremental snapshot continued after the restart and read every row"
+elif [ "$RESTART_ROWS_READ" = "$RESTART_ROWS" ] && [ "${RESTART_CONTINUED:-0}" -ge 1 ]; then
+    if [ "$VALUE_FIXES_SUPPORTED" = "true" ]; then
+        fail "Step 21u: the snapshot continued after the restart and then read rows a second time: $READS_AT_END records for $RESTART_ROWS rows (debezium/dbz#3262)"
+    fi
+    warn "The snapshot continued after the restart and then read rows a second time: $READS_AT_END records for $RESTART_ROWS rows."
+elif [ "$RESTART_ROWS_READ" = "$RESTART_ROWS" ] && [ "$VALUE_FIXES_SUPPORTED" = "true" ]; then
+    fail "Step 21u: every row was read, and the snapshot was through before the restart took effect. Set RESTART_ROWS to a larger number."
+elif [ "$RESTART_ROWS_READ" = "$RESTART_ROWS" ]; then
+    warn "Connector $CONNECTOR_VERSION read every row: the snapshot was through before the restart took effect, or it started again from the first row. Set RESTART_ROWS to a larger number for this step."
+elif [ "$VALUE_FIXES_SUPPORTED" = "true" ]; then
+    fail "The incremental snapshot read $RESTART_ROWS_READ of $RESTART_ROWS rows across a restart, with a connector that is expected to have the fix (debezium/dbz#3262)"
+else
+    warn "Connector $CONNECTOR_VERSION: the incremental snapshot read $RESTART_ROWS_READ of $RESTART_ROWS rows. It does not continue after a restart of the connector (debezium/dbz#3262)."
+fi
+
 # ── Step 22: Summary ───────────────────────────────────────────────────────
 header "DEMO COMPLETE"
 echo ""
