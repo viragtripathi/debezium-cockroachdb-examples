@@ -584,6 +584,142 @@ TGT_CUST=$(docker exec demo-cockroachdb-target cockroach sql --insecure -d targe
 echo "  Source orders:    $SRC_ORD rows   |  Target orders:    $TGT_ORD rows"
 echo "  Source customers: $SRC_CUST rows   |  Target customers: $TGT_CUST rows"
 
+# ── Step 21b: An incremental snapshot across a restart of the connector ───
+header "STEP 21b: An Incremental Snapshot Continues After a Restart of the Connector (debezium/dbz#3262)"
+info "The connector keeps the tables of a running incremental snapshot and the last row that it has emitted"
+info "in its offsets, and continues the snapshot after a restart. A sinkless changefeed delivers the events"
+info "since the last resolved timestamp again after a restart, and the signal of the snapshot can be one of"
+info "them: the connector ignores it while the snapshot runs. Without the fix the snapshot starts again from"
+info "the first row, or the rest of the table is not read."
+# This check covers a connector fix that is in no release yet. VALUE_FIXES_SUPPORTED=true says that the
+# connector has the fix, and then a miss fails the demo. The default is the value of BUILD_FROM_SOURCE.
+VALUE_FIXES_SUPPORTED="${VALUE_FIXES_SUPPORTED:-$BUILD_FROM_SOURCE}"
+# The restart has to come while the snapshot runs. After every chunk the snapshot waits for a signal row
+# that the changefeed delivers. CockroachDB v25.4 delivers a row of a sinkless changefeed about a second
+# after its commit and v26.4 within milliseconds, so 40 chunks take about 40 seconds on the one and a
+# fraction of a second on the other. The table is large enough that its rows alone take some seconds.
+RESTART_ROWS="${RESTART_ROWS:-200000}"
+RESTART_TOPIC=crdb_restart.public.snap_restart
+get_end_offset() {
+    docker exec demo-kafka kafka-run-class kafka.tools.GetOffsetShell \
+        --broker-list localhost:9092 --topic "$1" 2>/dev/null | awk -F: '{s+=$3} END{print s+0}'
+}
+task_state() {
+    curl -s "http://localhost:8083/connectors/$1/status" 2>/dev/null \
+        | python3 -c "import sys,json; t=json.load(sys.stdin).get('tasks',[]); print(t[0]['state'] if t else 'NO_TASK')" 2>/dev/null || echo "UNKNOWN"
+}
+docker exec -i demo-cockroachdb cockroach sql --insecure -d demodb -e "
+CREATE TABLE snap_restart_signal (id STRING PRIMARY KEY, type STRING NOT NULL, data STRING);
+CREATE TABLE snap_restart (id INT8 PRIMARY KEY, v STRING NOT NULL);
+INSERT INTO snap_restart SELECT g, 'row ' || g::STRING FROM generate_series(1, $RESTART_ROWS) AS g;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE snap_restart_signal, snap_restart TO demo;
+GRANT CHANGEFEED ON TABLE snap_restart_signal, snap_restart TO demo;" >/dev/null 2>&1 \
+    || fail "Could not create the tables of step 21b"
+python3 -c "
+import json
+config = json.load(open('connector-config.json'))
+config['name'] = 'cockroachdb-sinkless-restart'
+config['config']['topic.prefix'] = 'crdb_restart'
+config['config']['table.include.list'] = 'public.snap_restart_signal,public.snap_restart'
+config['config']['signal.data.collection'] = 'demodb.public.snap_restart_signal'
+config['config']['incremental.snapshot.chunk.size'] = str(max(100, $RESTART_ROWS // 40))
+# No sink reads the topic of this connector, so its records need no schema.
+config['config']['key.converter.schemas.enable'] = 'false'
+config['config']['value.converter.schemas.enable'] = 'false'
+json.dump(config, open('/tmp/demo-restart.json', 'w'))"
+HTTP=$(curl -s -o /tmp/demo-restart-response.json -w '%{http_code}' -X POST -H "Content-Type: application/json" \
+    --data @/tmp/demo-restart.json http://localhost:8083/connectors)
+{ [ "$HTTP" = "201" ] || [ "$HTTP" = "409" ]; } || fail "restart connector deploy returned HTTP $HTTP: $(cat /tmp/demo-restart-response.json)"
+RESTART_STATE=UNKNOWN
+for i in $(seq 1 30); do
+    RESTART_STATE=$(task_state cockroachdb-sinkless-restart)
+    { [ "$RESTART_STATE" = "RUNNING" ] || [ "$RESTART_STATE" = "FAILED" ]; } && break
+    sleep 2
+done
+SCAN_RECORDS=0; READS_AT_RESTART=0; READS_AT_END=0
+if [ "$RESTART_STATE" = "RUNNING" ]; then
+    # The initial scan of the changefeed delivers the rows first. A sinkless changefeed is no job, so the
+    # rows of the scan are the sign that it runs.
+    for i in $(seq 1 60); do
+        SCAN_RECORDS=$(get_end_offset "$RESTART_TOPIC")
+        [ "${SCAN_RECORDS:-0}" -ge "$RESTART_ROWS" ] && break
+        sleep 2
+    done
+    sleep 5
+    SCAN_RECORDS=$(get_end_offset "$RESTART_TOPIC")
+    docker exec -i demo-cockroachdb cockroach sql --insecure -d demodb -e "
+INSERT INTO snap_restart_signal (id, type, data) VALUES ('restart-snapshot-1', 'execute-snapshot',
+    '{\"data-collections\": [\"demodb.public.snap_restart\"], \"type\": \"incremental\"}');" >/dev/null 2>&1
+    # The table has no other events, so every record after the scan is a row of the snapshot.
+    # The read of the offsets takes about a second by itself, so the loop has no pause.
+    for i in $(seq 1 60); do
+        READS_AT_RESTART=$(( $(get_end_offset "$RESTART_TOPIC") - SCAN_RECORDS ))
+        [ "$READS_AT_RESTART" -ge 1 ] && break
+    done
+    curl -s -X POST "http://localhost:8083/connectors/cockroachdb-sinkless-restart/restart?includeTasks=true&onlyFailed=false" -o /dev/null
+    # The snapshot is through when the connector says so. It has stopped when the topic has not grown for a
+    # minute. The records of the topic do not tell: a restart before the first resolved timestamp of the
+    # changefeed repeats the initial scan, and the snapshot continues after that scan.
+    RESTART_PREVIOUS=-1; RESTART_IDLE=0
+    for i in $(seq 1 90); do
+        RESTART_FINISHED=$(docker logs demo-connect 2>&1 | grep -c "incremental snapshotting of table 'demodb.public.snap_restart' finished" || true)
+        [ "${RESTART_FINISHED:-0}" -ge 1 ] && break
+        READS_AT_END=$(get_end_offset "$RESTART_TOPIC")
+        if [ "$READS_AT_END" = "$RESTART_PREVIOUS" ]; then RESTART_IDLE=$((RESTART_IDLE + 1)); else RESTART_IDLE=0; fi
+        [ "$RESTART_IDLE" -ge 12 ] && break
+        RESTART_PREVIOUS=$READS_AT_END
+        sleep 5
+    done
+    # The records of the last chunk follow the line in the log.
+    sleep 10
+fi
+RESTART_RESULT=$(docker exec demo-kafka kafka-console-consumer --bootstrap-server localhost:9092 --topic "$RESTART_TOPIC" \
+    --from-beginning --timeout-ms 5000 2>/dev/null | python3 -c "
+import sys, json
+records = 0
+rows = set()
+for line in sys.stdin:
+    try:
+        record = json.loads(line)
+    except ValueError:
+        continue
+    payload = record.get('payload', record) or {}
+    if payload.get('op') == 'r' and (payload.get('source') or {}).get('snapshot') == 'incremental':
+        records += 1
+        rows.add((payload.get('after') or {}).get('id'))
+print(records, len(rows))" 2>/dev/null || echo "0 0")
+set -- $RESTART_RESULT
+RESTART_RECORDS=${1:-0}; RESTART_ROWS_READ=${2:-0}
+RESTART_CONTINUED=$(docker logs demo-connect 2>&1 | grep -c "It continues with table demodb.public.snap_restart" || true)
+RESTART_SIGNAL_AGAIN=$(docker logs demo-connect 2>&1 | grep -c "The incremental snapshot that the signal 'restart-snapshot-1' started is still running" || true)
+RESTART_SCAN_AGAIN=$(docker logs demo-connect 2>&1 | grep -c "The connector has started a changefeed that does not start at a cursor of the offsets" || true)
+RESTART_END_STATE=$(task_state cockroachdb-sinkless-restart)
+curl -s -X DELETE http://localhost:8083/connectors/cockroachdb-sinkless-restart -o /dev/null
+docker exec -i demo-cockroachdb cockroach sql --insecure -d demodb \
+    -e "DROP TABLE IF EXISTS snap_restart_signal, snap_restart;" >/dev/null 2>&1 || true
+info "task state after the start: $RESTART_STATE | at the end: $RESTART_END_STATE"
+info "records of the snapshot when the connector was restarted: $READS_AT_RESTART | at the end: $RESTART_RECORDS"
+info "rows with a record of the snapshot: $RESTART_ROWS_READ of $RESTART_ROWS"
+info "log lines that say that the snapshot continues from the offsets: $RESTART_CONTINUED"
+info "log lines that say that the signal of the running snapshot arrived again: $RESTART_SIGNAL_AGAIN"
+info "log lines that say that the snapshot read a chunk again after the initial scan had run again: $RESTART_SCAN_AGAIN"
+if [ "$RESTART_ROWS_READ" = "$RESTART_ROWS" ] && [ "${RESTART_CONTINUED:-0}" -ge 1 ] && [ "$RESTART_RECORDS" -lt "$((RESTART_ROWS + READS_AT_RESTART))" ]; then
+    success "The incremental snapshot continued after the restart and read every row"
+elif [ "$RESTART_ROWS_READ" = "$RESTART_ROWS" ] && [ "${RESTART_CONTINUED:-0}" -ge 1 ]; then
+    if [ "$VALUE_FIXES_SUPPORTED" = "true" ]; then
+        fail "Step 21b: the snapshot continued after the restart and then read rows a second time: $RESTART_RECORDS records for $RESTART_ROWS rows (debezium/dbz#3262)"
+    fi
+    warn "The snapshot continued after the restart and then read rows a second time: $RESTART_RECORDS records for $RESTART_ROWS rows."
+elif [ "$RESTART_ROWS_READ" = "$RESTART_ROWS" ] && [ "$VALUE_FIXES_SUPPORTED" = "true" ]; then
+    fail "Step 21b: every row was read, and the snapshot was through before the restart took effect. Set RESTART_ROWS to a larger number."
+elif [ "$RESTART_ROWS_READ" = "$RESTART_ROWS" ]; then
+    warn "Connector $CONNECTOR_VERSION read every row with $RESTART_RECORDS records: the snapshot was through before the restart took effect, or it started again from the first row (debezium/dbz#3262)."
+elif [ "$VALUE_FIXES_SUPPORTED" = "true" ]; then
+    fail "The incremental snapshot read $RESTART_ROWS_READ of $RESTART_ROWS rows across a restart, with a connector that is expected to have the fix (debezium/dbz#3262)"
+else
+    warn "Connector $CONNECTOR_VERSION: the incremental snapshot read $RESTART_ROWS_READ of $RESTART_ROWS rows. It does not continue after a restart of the connector (debezium/dbz#3262)."
+fi
+
 # ── Step 22: Summary ───────────────────────────────────────────────────────
 header "DEMO COMPLETE"
 echo ""

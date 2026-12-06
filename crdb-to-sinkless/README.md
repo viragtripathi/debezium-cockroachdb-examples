@@ -109,6 +109,7 @@ CONNECTOR_VERSION=3.7.0.Final COCKROACHDB_VERSION=v25.4.22 DEBEZIUM_VERSION=3.7.
 | `CONFLUENT_VERSION`   | `7.4.0`       | Confluent Platform (Kafka/ZK) image tag                      |
 | `BUILD_FROM_SOURCE`   | `false`       | Build connector from local source instead of downloading     |
 | `SKIP_BUILD`          | `false`       | Skip download/build, use existing jars in `connect-plugins/` |
+| `VALUE_FIXES_SUPPORTED` | `BUILD_FROM_SOURCE` | `true` makes a missed check of step 21b fail the demo; otherwise it is reported |
 
 ## How the demo proves it is sinkless
 
@@ -125,6 +126,14 @@ Step 11b makes the sinkless behavior explicit:
 The rest of the demo (initial snapshot, live DML, schema evolution, incremental snapshot, multi-schema
 table, and the round-trip into the target CockroachDB) runs exactly as in `crdb-to-crdb`, showing the
 downstream behavior is unchanged.
+
+Step 21b restarts the connector while an incremental snapshot runs
+([debezium/dbz#3262](https://github.com/debezium/dbz/issues/3262)). The connector keeps the progress of the
+snapshot in its offsets, so the snapshot must continue after the restart and read every row. After a restart a
+sinkless changefeed delivers the events since the last resolved timestamp again, and the signal that started
+the snapshot can be one of them; the connector must not start the snapshot a second time while it runs.
+A restart before the first resolved timestamp of the changefeed, which CockroachDB v26.4 sends about 30 seconds
+after the start, repeats the initial scan. The snapshot then continues after that scan, and the step reports it.
 
 ## Connector configuration
 
