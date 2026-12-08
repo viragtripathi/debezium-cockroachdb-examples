@@ -730,6 +730,61 @@ else
     warn "Connector $CONNECTOR_VERSION does not include per-row commit timestamps (debezium/dbz#2919): source.ts_hlc stays empty on this build. Use BUILD_FROM_SOURCE=true or a newer release to see them."
 fi
 
+# ── Step 20c2: Time of the change in source.ts_ms (debezium/dbz#2925) ──────
+header "STEP 20c2: Time of the Change in source.ts_ms (debezium/dbz#2925)"
+info "source.ts_ms, ts_us and ts_ns are the time at which CockroachDB committed the change of the row."
+info "Builds without debezium/dbz#2925 put the time of the last resolved timestamp there, so the rows"
+info "between two resolved timestamps share one value. Checking the changes on the orders topic..."
+# For a create, an update or a delete, source.ts_hlc (the MVCC timestamp of the row, step 20c) and
+# source.ts_ns are the same instant. A row that CockroachDB sends again after a schema change has the
+# time of that schema change in source.ts_ns, which is later than its source.ts_hlc. No change has a
+# time before its source.ts_hlc. On a build without the change every one has, because the last
+# resolved timestamp is older than the commit of a row that follows it.
+# A connector that is built from source has the change. SOURCE_TIME_SUPPORTED=true says that a release
+# has it, and then a topic without a matching change fails the step.
+SOURCE_TIME_SUPPORTED="${SOURCE_TIME_SUPPORTED:-$BUILD_FROM_SOURCE}"
+SOURCE_TIME_RESULT=$(echo "$EVENTS" | python3 -c "
+import sys, json
+from decimal import Decimal
+changes = same = earlier = wrong_ms = 0
+millis = set()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        payload = json.loads(line).get('payload') or {}
+    except Exception:
+        continue
+    if payload.get('op') not in ('c', 'u', 'd'):
+        continue
+    source = payload.get('source') or {}
+    hlc, ns, ms = source.get('ts_hlc'), source.get('ts_ns'), source.get('ts_ms')
+    if not hlc or ns is None or ms is None:
+        continue
+    changes += 1
+    millis.add(ms)
+    written = int(Decimal(hlc))
+    if int(ns) == written:
+        same += 1
+    elif int(ns) < written:
+        earlier += 1
+    if int(ms) != int(ns) // 1000000:
+        wrong_ms += 1
+print(f'{changes} {same} {earlier} {len(millis)} {wrong_ms}')
+" 2>/dev/null || echo "0 0 0 0 0")
+set -- $SOURCE_TIME_RESULT
+ST_CHANGES=${1:-0}; ST_SAME=${2:-0}; ST_EARLIER=${3:-0}; ST_MILLIS=${4:-0}; ST_WRONG_MS=${5:-0}
+ST_LATER=$((ST_CHANGES - ST_SAME - ST_EARLIER))
+info "changes on orders with source.ts_hlc: $ST_CHANGES, with source.ts_ns at the same instant: $ST_SAME, sent again after a schema change with the later time: $ST_LATER, with a time before their commit: $ST_EARLIER, distinct source.ts_ms values: $ST_MILLIS"
+if [ "$ST_SAME" -gt 0 ] && [ "$ST_EARLIER" = "0" ] && [ "$ST_WRONG_MS" = "0" ]; then
+    success "$ST_SAME of $ST_CHANGES changes carry the commit time of their row in source.ts_ns, none carries an earlier time, and source.ts_ms is the same time in milliseconds"
+elif [ "$SOURCE_TIME_SUPPORTED" = "true" ]; then
+    fail "Expected changes whose source.ts_ns is the commit time of the row (debezium/dbz#2925): $ST_SAME of $ST_CHANGES, with a time before their commit: $ST_EARLIER, source.ts_ms that differ from source.ts_ns: $ST_WRONG_MS"
+else
+    warn "Connector $CONNECTOR_VERSION does not put the time of the change into source.ts_ms (debezium/dbz#2925): the field is the time of the last resolved timestamp on this build."
+fi
+
 # ── Step 20d: One-time copy with snapshot.mode=initial_only ─────────────────
 header "STEP 20d: One-Time Copy with snapshot.mode=initial_only (debezium/dbz#2966)"
 info "A second source connector (initial-only-source-config.json) copies the current orders once:"

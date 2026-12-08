@@ -50,6 +50,7 @@ CONNECTOR_VERSION=3.7.0.Final COCKROACHDB_VERSION=v25.4.22 DEBEZIUM_VERSION=3.7.
 | `WORKLOAD`            | (unset)       | `bank` adds a realistic-traffic phase using `cockroach workload bank` |
 | `OLD_PATCH_VERSION`   | (unset)       | Step 21p starts one more CockroachDB node of this version, for example `v25.4.21` |
 | `VALUE_FIXES_SUPPORTED` | `BUILD_FROM_SOURCE` | `true` makes a missed check of steps 21q to 21u fail the demo; otherwise it is reported |
+| `SOURCE_TIME_SUPPORTED` | `BUILD_FROM_SOURCE` | `true` makes a missed check of step 20c2 fail the demo; otherwise it is reported |
 | `WORKLOAD_DURATION`   | `30s`         | How long the bank workload runs                              |
 | `WORKLOAD_MAX_RATE`   | `50`          | Cap on bank workload operations per second                   |
 
@@ -77,6 +78,7 @@ The script is fully automated and runs through 22 steps:
 20. **Display Debezium change events** from the output topic (op=c, op=u, op=d)
 20b. **Multi-schema regression check** ([debezium/dbz#1973](https://github.com/debezium/dbz/issues/1973)): verify events from `inventory.warehouse_items` appear on `crdb.inventory.warehouse_items`
 20c. **Per-row commit timestamp check** ([debezium/dbz#2919](https://github.com/debezium/dbz/issues/2919)): every changefeed event carries its row's MVCC timestamp in `source.ts_hlc`, and incremental-snapshot reads carry none
+20c2. **Time of the change in `source.ts_ms`** ([debezium/dbz#2925](https://github.com/debezium/dbz/issues/2925)): `source.ts_ms`, `ts_us` and `ts_ns` of a create, update or delete are the time at which CockroachDB committed the change, the same instant as `source.ts_hlc`; a build without the change puts the time of the last resolved timestamp there
 20d. **One-time copy with `snapshot.mode=initial_only`** ([debezium/dbz#2966](https://github.com/debezium/dbz/issues/2966)): a second connector emits each current order once as a snapshot read and stops; a restart does not scan again
 21. **Verify data in target CRDB** and compare source vs target row counts
 21e. **Changefeed redelivery check** ([debezium/dbz#2927](https://github.com/debezium/dbz/issues/2927)): the step inserts an order and pauses and resumes the changefeed job, which makes CockroachDB write the insert to the changefeed topic a second time; the connector must emit it once
