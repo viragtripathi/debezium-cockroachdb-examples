@@ -785,6 +785,56 @@ else
     warn "Connector $CONNECTOR_VERSION does not put the time of the change into source.ts_ms (debezium/dbz#2925): the field is the time of the last resolved timestamp on this build."
 fi
 
+# ── Step 20c3: Resolved timestamp in source.resolved_ts (debezium/dbz#3270) ─
+header "STEP 20c3: Resolved Timestamp in source.resolved_ts (debezium/dbz#3270)"
+info "source.resolved_ts is the latest resolved timestamp that the connector has received for every"
+info "captured table. Before CockroachDB emits a resolved timestamp, it emits every change up to it."
+info "Builds without debezium/dbz#3270 leave the field empty. Checking the changes on the orders topic..."
+# The field is empty until every captured table has delivered a resolved timestamp after a start of the
+# connector. A row arrives before the resolved timestamp that covers it, so the value is earlier than
+# the time of the change (source.ts_ns, step 20c2) unless CockroachDB delivers the row again.
+# A connector that is built from source has the change. RESOLVED_TS_SUPPORTED=true says that a release
+# has it, and then a topic without a resolved timestamp fails the step.
+RESOLVED_TS_SUPPORTED="${RESOLVED_TS_SUPPORTED:-$BUILD_FROM_SOURCE}"
+RESOLVED_TS_RESULT=$(echo "$EVENTS" | python3 -c "
+import sys, json, re
+from decimal import Decimal
+changes = with_resolved = malformed = earlier = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        payload = json.loads(line).get('payload') or {}
+    except Exception:
+        continue
+    if payload.get('op') not in ('c', 'u', 'd'):
+        continue
+    changes += 1
+    source = payload.get('source') or {}
+    resolved = source.get('resolved_ts')
+    if resolved is None:
+        continue
+    with_resolved += 1
+    if not re.fullmatch(r'[0-9]+[.][0-9]{10}', str(resolved)):
+        malformed += 1
+        continue
+    ns = source.get('ts_ns')
+    if ns is not None and int(Decimal(resolved)) < int(ns):
+        earlier += 1
+print(f'{changes} {with_resolved} {malformed} {earlier}')
+" 2>/dev/null || echo "0 0 0 0")
+set -- $RESOLVED_TS_RESULT
+RT_CHANGES=${1:-0}; RT_WITH=${2:-0}; RT_MALFORMED=${3:-0}; RT_EARLIER=${4:-0}
+info "changes on orders: $RT_CHANGES, with source.resolved_ts: $RT_WITH, of them with a resolved timestamp before the time of the change: $RT_EARLIER, with a value that is not a CockroachDB timestamp: $RT_MALFORMED"
+if [ "$RT_WITH" -gt 0 ] && [ "$RT_MALFORMED" = "0" ] && [ "$RT_EARLIER" -gt 0 ]; then
+    success "$RT_WITH of $RT_CHANGES changes carry the resolved timestamp that the connector had received, $RT_EARLIER of them one before the time of the change"
+elif [ "$RESOLVED_TS_SUPPORTED" = "true" ]; then
+    fail "Expected changes with a resolved timestamp in source.resolved_ts (debezium/dbz#3270): $RT_WITH of $RT_CHANGES, before the time of the change: $RT_EARLIER, not a CockroachDB timestamp: $RT_MALFORMED"
+else
+    warn "Connector $CONNECTOR_VERSION leaves source.resolved_ts empty (debezium/dbz#3270)."
+fi
+
 # ── Step 20d: One-time copy with snapshot.mode=initial_only ─────────────────
 header "STEP 20d: One-Time Copy with snapshot.mode=initial_only (debezium/dbz#2966)"
 info "A second source connector (initial-only-source-config.json) copies the current orders once:"
@@ -1487,6 +1537,28 @@ print(json.dumps(config))" > /tmp/demo-reserved-option.json
                 ;;
             *)
                 fail "Unexpected validation result for a reserved changefeed option property: $VALIDATE_OPTION"
+                ;;
+        esac
+        # provide.transaction.metadata=true (debezium/dbz#3269). A changefeed does not report which rows a
+        # transaction changed together, so the connector refuses the option. A build without the change
+        # accepts it, and its task then fails at the first event. A connector that is built from source has
+        # the change. TXN_METADATA_REFUSED=true says that a release has it.
+        TXN_METADATA_REFUSED="${TXN_METADATA_REFUSED:-$BUILD_FROM_SOURCE}"
+        VALIDATE_TXN=$(validation_errors provide.transaction.metadata true)
+        info "provide.transaction.metadata=true: error count | messages = $VALIDATE_TXN"
+        case "$VALIDATE_TXN" in
+            1\|"provide.transaction.metadata: "*"cannot provide transaction metadata"*)
+                success "Kafka Connect reports that the connector cannot provide transaction metadata"
+                ;;
+            0\|*)
+                if [ "$TXN_METADATA_REFUSED" = "true" ]; then
+                    fail "Expected a validation error for provide.transaction.metadata=true (debezium/dbz#3269): $VALIDATE_TXN"
+                else
+                    warn "Connector $CONNECTOR_VERSION accepts provide.transaction.metadata=true, and its task then fails at the first event (debezium/dbz#3269)."
+                fi
+                ;;
+            *)
+                fail "Unexpected validation result for provide.transaction.metadata=true: $VALIDATE_TXN"
                 ;;
         esac
         ;;
