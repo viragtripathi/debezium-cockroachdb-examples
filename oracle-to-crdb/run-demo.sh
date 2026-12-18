@@ -133,15 +133,17 @@ success "DML executed on Oracle: 1 insert, 1 update, 1 delete"
 
 header "STEP 6: Verify the Data in CockroachDB"
 # Poll instead of a fixed sleep: LogMiner capture latency varies, and on a rerun the
-# pipeline also has to drain the setup-phase reset before the DML lands.
+# pipeline also has to drain the setup-phase reset before the DML lands. The JDBC sink of
+# 3.8.0 and later creates the table when Kafka Connect commits offsets, up to a minute after
+# the sink starts, so a query can fail until then.
 info "Waiting for LogMiner capture and sink delivery (polling for the expected final state)..."
 ROWS=""
 TIER=""
 for i in $(seq 1 40); do
     ROWS=$(docker exec ora2crdb-cockroachdb cockroach sql --insecure -d targetdb --format=csv \
-        -e "SELECT count(*) FROM customers;" 2>/dev/null | tail -1)
+        -e "SELECT count(*) FROM customers;" 2>/dev/null | tail -1 || echo "")
     TIER=$(docker exec ora2crdb-cockroachdb cockroach sql --insecure -d targetdb --format=csv \
-        -e "SELECT tier FROM customers WHERE name = 'Bob Smith';" 2>/dev/null | tail -1)
+        -e "SELECT tier FROM customers WHERE name = 'Bob Smith';" 2>/dev/null | tail -1 || echo "")
     if [ "$ROWS" = "3" ] && [ "$TIER" = "platinum" ]; then break; fi
     echo -n "."
     sleep 5

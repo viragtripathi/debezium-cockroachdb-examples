@@ -33,7 +33,7 @@ first boot creates the database, which takes 10 minutes or more; later runs on t
 containers start much faster.
 
 One version note: the delete step exercises connector fixes that ship in 3.7.0.Final and
-later. The script downloads that release from Maven Central by default; set
+later. The script downloads 3.8.0.Final from Maven Central by default; set
 BUILD_FROM_SOURCE=true to build from the sibling debezium-connector-cockroachdb checkout
 instead.
 
