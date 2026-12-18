@@ -3,7 +3,7 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONNECTOR_PROJECT="${SCRIPT_DIR}/../../debezium-connector-cockroachdb"
-CONNECTOR_VERSION="${CONNECTOR_VERSION:-3.7.0.Final}"
+CONNECTOR_VERSION="${CONNECTOR_VERSION:-3.8.0.Final}"
 SKIP_BUILD="${SKIP_BUILD:-false}"
 BUILD_FROM_SOURCE="${BUILD_FROM_SOURCE:-false}"
 
@@ -114,7 +114,7 @@ else
             warn "Download failed. The version ${CONNECTOR_VERSION} may not be published yet."
             info "Options:"
             info "  1. Build from source:  BUILD_FROM_SOURCE=true ./run-demo.sh"
-            info "  2. Specify a version:  CONNECTOR_VERSION=3.7.0.Final ./run-demo.sh"
+            info "  2. Specify a version:  CONNECTOR_VERSION=3.8.0.Final ./run-demo.sh"
             info "  3. Place jars manually in connect-plugins/debezium-connector-cockroachdb/ and run with SKIP_BUILD=true"
             fail "Cannot proceed without connector plugin"
         fi
@@ -591,9 +591,17 @@ info "in its offsets, and continues the snapshot after a restart. A sinkless cha
 info "since the last resolved timestamp again after a restart, and the signal of the snapshot can be one of"
 info "them: the connector ignores it while the snapshot runs. Without the fix the snapshot starts again from"
 info "the first row, or the rest of the table is not read."
-# This check covers a connector fix that is in no release yet. VALUE_FIXES_SUPPORTED=true says that the
-# connector has the fix, and then a miss fails the demo. The default is the value of BUILD_FROM_SOURCE.
-VALUE_FIXES_SUPPORTED="${VALUE_FIXES_SUPPORTED:-$BUILD_FROM_SOURCE}"
+# This check covers a connector fix that ships in 3.8.0.Beta1 and later, and that is on the 3.7 branch for
+# 3.7.2. With the fix a miss fails the demo. Releases without it are 3.6.x, 3.7.0.x, 3.7.1.x and the
+# 3.8.0 Alpha releases. VALUE_FIXES_SUPPORTED=true or false overrides the choice.
+if [ -z "${VALUE_FIXES_SUPPORTED:-}" ]; then
+    VALUE_FIXES_SUPPORTED=true
+    if [ "$BUILD_FROM_SOURCE" != "true" ]; then
+        case "$CONNECTOR_VERSION" in
+            3.6.*|3.7.0.*|3.7.1.*|3.8.0.Alpha*) VALUE_FIXES_SUPPORTED=false ;;
+        esac
+    fi
+fi
 # The restart has to come while the snapshot runs. After every chunk the snapshot waits for a signal row
 # that the changefeed delivers. CockroachDB v25.4 delivers a row of a sinkless changefeed about a second
 # after its commit and v26.4 within milliseconds, so 40 chunks take about 40 seconds on the one and a

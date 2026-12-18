@@ -63,14 +63,14 @@ the PostgreSQL source connector and the JDBC sink connector.
 
 Override component versions:
 ```bash
-POSTGRES_VERSION=16 COCKROACHDB_VERSION=v25.4.22 DEBEZIUM_VERSION=3.7.0.Final ./run-demo.sh
+POSTGRES_VERSION=16 COCKROACHDB_VERSION=v25.4.22 DEBEZIUM_VERSION=3.8.0.Final ./run-demo.sh
 ```
 
 | Variable              | Default       | Description                             |
 |-----------------------|---------------|-----------------------------------------|
 | `POSTGRES_VERSION`    | `16`          | PostgreSQL image tag                    |
 | `COCKROACHDB_VERSION` | `v25.4.22`    | CockroachDB target image tag            |
-| `DEBEZIUM_VERSION`    | `3.7.0.Final` | Debezium Connect image tag              |
+| `DEBEZIUM_VERSION`    | `3.8.0.Final` | Debezium Connect image tag              |
 | `CONFLUENT_VERSION`   | `7.4.0`       | Confluent Platform (Kafka/ZK) image tag |
 
 ## What the Demo Shows

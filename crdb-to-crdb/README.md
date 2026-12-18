@@ -35,24 +35,24 @@ BUILD_FROM_SOURCE=true ./run-demo.sh
 
 Override component versions via environment variables:
 ```bash
-CONNECTOR_VERSION=3.7.0.Final COCKROACHDB_VERSION=v25.4.22 DEBEZIUM_VERSION=3.7.0.Final ./run-demo.sh
+CONNECTOR_VERSION=3.8.0.Final COCKROACHDB_VERSION=v25.4.22 DEBEZIUM_VERSION=3.8.0.Final ./run-demo.sh
 ```
 
 | Variable              | Default       | Description                                                  |
 |-----------------------|---------------|--------------------------------------------------------------|
-| `CONNECTOR_VERSION`   | `3.7.0.Final` | Connector plugin version to download from Maven Central     |
+| `CONNECTOR_VERSION`   | `3.8.0.Final` | Connector plugin version to download from Maven Central     |
 | `COCKROACHDB_VERSION` | `v25.4.22`    | CockroachDB image tag                                        |
-| `DEBEZIUM_VERSION`    | `3.7.0.Final` | Debezium Connect image tag                                   |
+| `DEBEZIUM_VERSION`    | `3.8.0.Final` | Debezium Connect image tag                                   |
 | `CONFLUENT_VERSION`   | `7.4.0`       | Confluent Platform (Kafka/ZK) image tag                      |
 | `BUILD_FROM_SOURCE`   | `false`       | Build connector from local source instead of downloading     |
 | `SKIP_BUILD`          | `false`       | Skip download/build, use existing jars in `connect-plugins/` |
 | `OBSERVABILITY`       | `false`       | Also start the Prometheus + Grafana metrics overlay (`observability/`) |
 | `WORKLOAD`            | (unset)       | `bank` adds a realistic-traffic phase using `cockroach workload bank` |
 | `OLD_PATCH_VERSION`   | (unset)       | Step 21p starts one more CockroachDB node of this version, for example `v25.4.21` |
-| `VALUE_FIXES_SUPPORTED` | `BUILD_FROM_SOURCE` | `true` makes a missed check of steps 21q to 21u fail the demo; otherwise it is reported |
-| `SOURCE_TIME_SUPPORTED` | `BUILD_FROM_SOURCE` | `true` makes a missed check of step 20c2 fail the demo; otherwise it is reported |
-| `RESOLVED_TS_SUPPORTED` | `BUILD_FROM_SOURCE` | `true` makes a missed check of step 20c3 fail the demo; otherwise it is reported |
-| `TXN_METADATA_REFUSED` | `BUILD_FROM_SOURCE` | `true` makes a missed check of `provide.transaction.metadata` in step 21l fail the demo; otherwise it is reported |
+| `VALUE_FIXES_SUPPORTED` | from the connector version | `true` makes a missed check of steps 21q to 21u fail the demo; otherwise it is reported |
+| `SOURCE_TIME_SUPPORTED` | from the connector version | `true` makes a missed check of step 20c2 fail the demo; otherwise it is reported |
+| `RESOLVED_TS_SUPPORTED` | from the connector version | `true` makes a missed check of step 20c3 fail the demo; otherwise it is reported |
+| `TXN_METADATA_REFUSED` | from the connector version | `true` makes a missed check of `provide.transaction.metadata` in step 21l fail the demo; otherwise it is reported |
 | `WORKLOAD_DURATION`   | `30s`         | How long the bank workload runs                              |
 | `WORKLOAD_MAX_RATE`   | `50`          | Cap on bank workload operations per second                   |
 

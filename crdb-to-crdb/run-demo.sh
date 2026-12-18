@@ -3,10 +3,10 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONNECTOR_PROJECT="${SCRIPT_DIR}/../../debezium-connector-cockroachdb"
-CONNECTOR_VERSION="${CONNECTOR_VERSION:-3.7.0.Final}"
+CONNECTOR_VERSION="${CONNECTOR_VERSION:-3.8.0.Final}"
 # The JDBC sink is staged separately so its version can be pinned independently of the
 # Connect image (both default to the same release now).
-JDBC_SINK_VERSION="${JDBC_SINK_VERSION:-3.7.0.Final}"
+JDBC_SINK_VERSION="${JDBC_SINK_VERSION:-3.8.0.Final}"
 SKIP_BUILD="${SKIP_BUILD:-false}"
 BUILD_FROM_SOURCE="${BUILD_FROM_SOURCE:-false}"
 
@@ -143,7 +143,7 @@ else
             warn "Download failed. The version ${CONNECTOR_VERSION} may not be published yet."
             info "Options:"
             info "  1. Build from source:  BUILD_FROM_SOURCE=true ./run-demo.sh"
-            info "  2. Specify a version:  CONNECTOR_VERSION=3.7.0.Final ./run-demo.sh"
+            info "  2. Specify a version:  CONNECTOR_VERSION=3.8.0.Final ./run-demo.sh"
             info "  3. Place jars manually in connect-plugins/debezium-connector-cockroachdb/ and run with SKIP_BUILD=true"
             fail "Cannot proceed without connector plugin"
         fi
@@ -740,9 +740,17 @@ info "between two resolved timestamps share one value. Checking the changes on t
 # time of that schema change in source.ts_ns, which is later than its source.ts_hlc. No change has a
 # time before its source.ts_hlc. On a build without the change every one has, because the last
 # resolved timestamp is older than the commit of a row that follows it.
-# A connector that is built from source has the change. SOURCE_TIME_SUPPORTED=true says that a release
-# has it, and then a topic without a matching change fails the step.
-SOURCE_TIME_SUPPORTED="${SOURCE_TIME_SUPPORTED:-$BUILD_FROM_SOURCE}"
+# The change ships in 3.8.0.Beta1 and later. 3.6.x, 3.7.x and the 3.8.0 Alpha releases do not have it,
+# and on those the step reports instead of asserting. With the change a topic without a matching change
+# fails the step. SOURCE_TIME_SUPPORTED=true or false overrides the choice.
+if [ -z "${SOURCE_TIME_SUPPORTED:-}" ]; then
+    SOURCE_TIME_SUPPORTED=true
+    if [ "$BUILD_FROM_SOURCE" != "true" ]; then
+        case "$CONNECTOR_VERSION" in
+            3.6.*|3.7.*|3.8.0.Alpha*) SOURCE_TIME_SUPPORTED=false ;;
+        esac
+    fi
+fi
 SOURCE_TIME_RESULT=$(echo "$EVENTS" | python3 -c "
 import sys, json
 from decimal import Decimal
@@ -793,9 +801,17 @@ info "Builds without debezium/dbz#3270 leave the field empty. Checking the chang
 # The field is empty until every captured table has delivered a resolved timestamp after a start of the
 # connector. A row arrives before the resolved timestamp that covers it, so the value is earlier than
 # the time of the change (source.ts_ns, step 20c2) unless CockroachDB delivers the row again.
-# A connector that is built from source has the change. RESOLVED_TS_SUPPORTED=true says that a release
-# has it, and then a topic without a resolved timestamp fails the step.
-RESOLVED_TS_SUPPORTED="${RESOLVED_TS_SUPPORTED:-$BUILD_FROM_SOURCE}"
+# The change ships in 3.8.0.CR1 and later. 3.6.x, 3.7.x and the 3.8.0 Alpha and Beta releases do not have
+# it, and on those the step reports instead of asserting. With the change a topic without a resolved
+# timestamp fails the step. RESOLVED_TS_SUPPORTED=true or false overrides the choice.
+if [ -z "${RESOLVED_TS_SUPPORTED:-}" ]; then
+    RESOLVED_TS_SUPPORTED=true
+    if [ "$BUILD_FROM_SOURCE" != "true" ]; then
+        case "$CONNECTOR_VERSION" in
+            3.6.*|3.7.*|3.8.0.Alpha*|3.8.0.Beta*) RESOLVED_TS_SUPPORTED=false ;;
+        esac
+    fi
+fi
 RESOLVED_TS_RESULT=$(echo "$EVENTS" | python3 -c "
 import sys, json, re
 from decimal import Decimal
@@ -1278,9 +1294,17 @@ docker exec demo-cockroachdb cockroach sql --insecure \
     -e "CANCEL JOBS (SELECT job_id FROM [SHOW CHANGEFEED JOBS] WHERE status = 'running' AND description LIKE '%topic_prefix=crdb_options.%');" >/dev/null 2>&1 || true
 info "Removed the sink-options connector and its changefeed"
 
-# The checks in steps 21h to 21k cover connector fixes that are in no release yet. They run with a
-# connector that is built from source, or when REUSE_FIXES_SUPPORTED=true says that the release has them.
-REUSE_FIXES_SUPPORTED="${REUSE_FIXES_SUPPORTED:-$BUILD_FROM_SOURCE}"
+# The checks in steps 21h to 21k cover connector fixes that ship in 3.8.0.Beta1 and later, and that are on
+# the 3.7 branch for 3.7.2. They do not run on a release without the fixes (3.6.x, 3.7.0.x, 3.7.1.x and
+# the 3.8.0 Alpha releases). REUSE_FIXES_SUPPORTED=true or false overrides the choice.
+if [ -z "${REUSE_FIXES_SUPPORTED:-}" ]; then
+    REUSE_FIXES_SUPPORTED=true
+    if [ "$BUILD_FROM_SOURCE" != "true" ]; then
+        case "$CONNECTOR_VERSION" in
+            3.6.*|3.7.0.*|3.7.1.*|3.8.0.Alpha*) REUSE_FIXES_SUPPORTED=false ;;
+        esac
+    fi
+fi
 task_trace_line() {
     curl -s "http://localhost:8083/connectors/$1/status" 2>/dev/null | python3 -c "
 import sys, json
@@ -1541,9 +1565,16 @@ print(json.dumps(config))" > /tmp/demo-reserved-option.json
         esac
         # provide.transaction.metadata=true (debezium/dbz#3269). A changefeed does not report which rows a
         # transaction changed together, so the connector refuses the option. A build without the change
-        # accepts it, and its task then fails at the first event. A connector that is built from source has
-        # the change. TXN_METADATA_REFUSED=true says that a release has it.
-        TXN_METADATA_REFUSED="${TXN_METADATA_REFUSED:-$BUILD_FROM_SOURCE}"
+        # accepts it, and its task then fails at the first event. The change ships in 3.8.0.CR1 and later,
+        # and is on the 3.7 branch for 3.7.2. TXN_METADATA_REFUSED=true or false overrides the choice.
+        if [ -z "${TXN_METADATA_REFUSED:-}" ]; then
+            TXN_METADATA_REFUSED=true
+            if [ "$BUILD_FROM_SOURCE" != "true" ]; then
+                case "$CONNECTOR_VERSION" in
+                    3.6.*|3.7.0.*|3.7.1.*|3.8.0.Alpha*|3.8.0.Beta*) TXN_METADATA_REFUSED=false ;;
+                esac
+            fi
+        fi
         VALIDATE_TXN=$(validation_errors provide.transaction.metadata true)
         info "provide.transaction.metadata=true: error count | messages = $VALIDATE_TXN"
         case "$VALIDATE_TXN" in
@@ -1736,10 +1767,18 @@ print(json.dumps(config))" > /tmp/demo-old-patch.json
     fi
 fi
 
-# The checks in steps 21q to 21t cover connector fixes that are in no release yet. Each check reports
-# what the topics have. VALUE_FIXES_SUPPORTED=true says that the connector has the fixes, and then a
-# check that misses fails the demo. The default is the value of BUILD_FROM_SOURCE.
-VALUE_FIXES_SUPPORTED="${VALUE_FIXES_SUPPORTED:-$BUILD_FROM_SOURCE}"
+# The checks in steps 21q to 21t cover connector fixes that ship in 3.8.0.Beta1 and later, and that are on
+# the 3.7 branch for 3.7.2. Each check reports what the topics have. With the fixes a check that misses
+# fails the demo. Releases without them are 3.6.x, 3.7.0.x, 3.7.1.x and the 3.8.0 Alpha releases.
+# VALUE_FIXES_SUPPORTED=true or false overrides the choice.
+if [ -z "${VALUE_FIXES_SUPPORTED:-}" ]; then
+    VALUE_FIXES_SUPPORTED=true
+    if [ "$BUILD_FROM_SOURCE" != "true" ]; then
+        case "$CONNECTOR_VERSION" in
+            3.6.*|3.7.0.*|3.7.1.*|3.8.0.Alpha*) VALUE_FIXES_SUPPORTED=false ;;
+        esac
+    fi
+fi
 fidelity_report() {
     local step="$1" text="$2" issues="$3" oks misses
     oks=$(echo "$FIDELITY_RESULT" | grep -c "^OK $step " || true)

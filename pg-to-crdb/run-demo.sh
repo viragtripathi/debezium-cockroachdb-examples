@@ -41,6 +41,37 @@ wait_for_plugin() {
     return 1
 }
 
+# One line per table, the same SQL on the source and on the target: the row count and a hash of the
+# values that the changes of this demo touch.
+ORDERS_STATE="SELECT count(*)::text || ':' || coalesce(md5(string_agg(order_number || ':' || status, ',' ORDER BY order_number)), '') FROM"
+CUSTOMERS_STATE="SELECT count(*)::text || ':' || coalesce(md5(string_agg(email || ':' || tier, ',' ORDER BY email)), '') FROM"
+source_state() {
+    docker exec pg2crdb-postgres psql -U postgres -d sourcedb -At \
+        -c "$ORDERS_STATE orders" -c "$CUSTOMERS_STATE customers" 2>/dev/null | tr '\n' ' ' || true
+}
+target_state() {
+    local query
+    for query in "$ORDERS_STATE pgdemo_public_orders" "$CUSTOMERS_STATE pgdemo_public_customers"; do
+        docker exec pg2crdb-cockroachdb-target cockroach sql --insecure -d targetdb --format=csv \
+            -e "$query" 2>/dev/null | tail -1 || true
+    done | tr '\n' ' '
+}
+# Waits until the target has the rows of the source. The JDBC sink of 3.8.0 and later writes a batch that
+# is not full when Kafka Connect commits offsets, which is every 60 seconds by default
+# (offset.flush.interval.ms of the worker), so a small change can take a minute to arrive. Earlier
+# releases write after every poll.
+wait_for_target() {
+    local max="$1" waited=0 want
+    want=$(source_state)
+    while [ "$waited" -lt "$max" ]; do
+        if [ -n "$want" ] && [ "$(target_state)" = "$want" ]; then return 0; fi
+        echo -n "."
+        sleep 5
+        waited=$((waited + 5))
+    done
+    return 1
+}
+
 wait_for_task_running() {
     local name="$1" max="$2"
     for i in $(seq 1 "$max"); do
@@ -262,8 +293,14 @@ if ! wait_for_task_running "crdb-jdbc-sink" 30; then
     warn "Sink connector task did not reach RUNNING state"
 fi
 
-info "Waiting 15s for sink to process snapshot events..."
-sleep 15
+info "Waiting for the sink to write the snapshot rows to the target (up to 120s)..."
+if wait_for_target 120; then
+    echo ""
+    success "The target has the rows of the source"
+else
+    echo ""
+    warn "The target does not have the rows of the source yet"
+fi
 
 # ── Step 12: Verify initial snapshot in target ─────────────────────────────
 header "STEP 12: Verify Initial Snapshot in Target CockroachDB"
@@ -282,8 +319,14 @@ info "Executing UPDATE, INSERT, DELETE across different partitions..."
 docker exec -i pg2crdb-postgres psql -U postgres -d sourcedb < demo-operations.sql
 success "DML executed: 3 UPDATEs (2023, 2024, 2025 partitions), 1 INSERT (2026-04), 1 DELETE (2023-07), customer ops"
 
-info "Waiting 15s for CDC events to propagate..."
-sleep 15
+info "Waiting for the sink to write the changes to the target (up to 120s)..."
+if wait_for_target 120; then
+    echo ""
+    success "The target has the changes: updates, insert and delete"
+else
+    echo ""
+    fail "The target does not have the changes of the source after 120s"
+fi
 
 # ── Step 14: Verify DML replication ────────────────────────────────────────
 header "STEP 14: Verify DML Replication in Target CockroachDB"

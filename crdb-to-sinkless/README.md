@@ -98,18 +98,18 @@ BUILD_FROM_SOURCE=true ./run-demo.sh
 
 Override component versions via environment variables:
 ```bash
-CONNECTOR_VERSION=3.7.0.Final COCKROACHDB_VERSION=v25.4.22 DEBEZIUM_VERSION=3.7.0.Final ./run-demo.sh
+CONNECTOR_VERSION=3.8.0.Final COCKROACHDB_VERSION=v25.4.22 DEBEZIUM_VERSION=3.8.0.Final ./run-demo.sh
 ```
 
 | Variable              | Default       | Description                                                  |
 |-----------------------|---------------|--------------------------------------------------------------|
-| `CONNECTOR_VERSION`   | `3.7.0.Final` | Connector plugin version to download from Maven Central     |
+| `CONNECTOR_VERSION`   | `3.8.0.Final` | Connector plugin version to download from Maven Central     |
 | `COCKROACHDB_VERSION` | `v25.4.22`    | CockroachDB image tag                                        |
-| `DEBEZIUM_VERSION`    | `3.7.0.Final` | Debezium Connect image tag                                   |
+| `DEBEZIUM_VERSION`    | `3.8.0.Final` | Debezium Connect image tag                                   |
 | `CONFLUENT_VERSION`   | `7.4.0`       | Confluent Platform (Kafka/ZK) image tag                      |
 | `BUILD_FROM_SOURCE`   | `false`       | Build connector from local source instead of downloading     |
 | `SKIP_BUILD`          | `false`       | Skip download/build, use existing jars in `connect-plugins/` |
-| `VALUE_FIXES_SUPPORTED` | `BUILD_FROM_SOURCE` | `true` makes a missed check of step 21b fail the demo; otherwise it is reported |
+| `VALUE_FIXES_SUPPORTED` | from the connector version | `true` makes a missed check of step 21b fail the demo; otherwise it is reported |
 
 ## How the demo proves it is sinkless
 

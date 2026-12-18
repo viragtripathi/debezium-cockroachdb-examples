@@ -3,8 +3,10 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONNECTOR_PROJECT="${SCRIPT_DIR}/../../debezium-connector-cockroachdb"
-CONNECTOR_VERSION="${CONNECTOR_VERSION:-3.7.0.Final}"
-NEO4J_CONNECTOR_VERSION="${NEO4J_CONNECTOR_VERSION:-5.5.2}"
+CONNECTOR_VERSION="${CONNECTOR_VERSION:-3.8.0.Final}"
+# The Connect image of Debezium 3.8.0 has Kafka 4.4. The 5.x releases of the Neo4j connector do not load on
+# it (NoClassDefFoundError: org/apache/kafka/common/utils/AppInfoParser); 6.1.0 does.
+NEO4J_CONNECTOR_VERSION="${NEO4J_CONNECTOR_VERSION:-6.1.0}"
 SKIP_BUILD="${SKIP_BUILD:-false}"
 BUILD_FROM_SOURCE="${BUILD_FROM_SOURCE:-false}"
 
@@ -129,6 +131,13 @@ cd "$SCRIPT_DIR"
 # ── Step 2: Obtain Neo4j connector plugin ───────────────────────────────────
 header "STEP 2: Obtain Neo4j Connector Plugin (${NEO4J_CONNECTOR_VERSION})"
 NEO4J_JAR="neo4j-kafka-connect-neo4j-${NEO4J_CONNECTOR_VERSION}.jar"
+# Kafka Connect loads every jar of the plugin directory, so a jar of another version must not stay in it.
+for other in "$SCRIPT_DIR"/connect-plugins-neo4j/neo4j-kafka-connect-neo4j-*.jar; do
+    if [ -e "$other" ] && [ "$(basename "$other")" != "$NEO4J_JAR" ]; then
+        rm -f "$other"
+        info "Removed $(basename "$other") of another version from connect-plugins-neo4j/"
+    fi
+done
 if [ -f "$SCRIPT_DIR/connect-plugins-neo4j/${NEO4J_JAR}" ]; then
     success "Neo4j connector plugin already present in connect-plugins-neo4j/"
 else
